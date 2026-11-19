@@ -12,6 +12,7 @@ import DOMPurify from 'dompurify';
 
 import { bridge, events } from '../bridge.js';
 import { icon } from '../icons.js';
+import { confirmAction } from './dialogs.js';
 
 // The same sanitizing as a note's preview.
 const SANITIZE = {
@@ -619,7 +620,8 @@ export function createClaudeView({ onStateChanged, notify }) {
     thread.running = false;
     setStatus(thread, '');
     closeAssistant(thread);
-    if (ev.stopped) addNote(thread, 'Stopped.');
+    // interrupted: Stop ended the reply; agents running in the background go on.
+    if (ev.stopped || ev.interrupted) addNote(thread, 'Stopped.');
     else if (ev.error) addNote(thread, ev.error, 'error');
     if (Array.isArray(ev.denials) && ev.denials.length) addCard(thread, ev.denials);
     if (ev.gone) thread.id = null; // it never got going: the next message starts the chat fresh
@@ -639,6 +641,13 @@ export function createClaudeView({ onStateChanged, notify }) {
         addNote(thread, `Refused without asking: ${ev.tool} ${ev.summary || ''}. ${ev.message || ''}`.trim(), 'error');
         break;
       case 'done': finish(thread, ev); refreshChats(); break;
+      case 'turn_start':
+        // Claude started a reply by itself: an agent it left working in the background finished.
+        thread.running = true;
+        thread.stick = true;
+        setStatus(thread, 'An agent finished. Claude is reading what it found…');
+        refreshChats();
+        break;
       case 'queue_delivered':
         settle(thread, ev.ids, 'delivered');
         for (const item of queuedByIds(thread, ev.ids)) markDelivered(thread, item);
@@ -1034,8 +1043,23 @@ export function createClaudeView({ onStateChanged, notify }) {
     }
   }
 
+  /* Stop the reply.  Claude Code stops the agents working in the chat with it,
+     so when some are, ask first: they may be the long job the user wants. */
   async function stop() {
-    if (active?.running && active.id) await bridge.claude_stop(active.id);
+    const thread = active;
+    if (!thread?.running || !thread.id) return;
+    await refreshChats();
+    const agents = info.chats.find(c => c.id === thread.id)?.agents || 0;
+    if (agents > 0) {
+      const ok = await confirmAction({
+        title: 'Stop the agents too?',
+        message: `Stopping this reply also stops ${agents === 1 ? 'the agent' : `the ${agents} agents`} `
+          + 'working in the background in this chat.',
+        confirmLabel: 'Stop everything', cancelLabel: 'Keep going', danger: true,
+      });
+      if (!ok) return;
+    }
+    if (thread.running && thread.id) await bridge.claude_stop(thread.id);
   }
 
   form.addEventListener('submit', (e) => {

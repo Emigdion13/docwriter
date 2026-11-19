@@ -1167,6 +1167,13 @@ export const bridge = {
     return { ok: true };
   },
 
+  /** End a chat's Claude Code process: the reply and every agent running in it stop. */
+  async claude_end(chat_id) {
+    const api = await waitForBridge();
+    if (api?.claude_end) return await api.claude_end(chat_id);
+    return { ok: true };
+  },
+
   /** A message typed while Claude replies; it gets it at its next step (queue_delivered),
       or as the next message when the reply ends (queue_sent). */
   async claude_queue(chat_id, text) {

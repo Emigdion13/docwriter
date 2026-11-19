@@ -2829,8 +2829,14 @@ class Api:
 
     @bridge_method
     def claude_stop(self, chat_id: str) -> dict[str, bool]:
-        """Stop the reply being written in a chat."""
+        """Stop the reply being written in a chat, and the agents running in it."""
         self.claude.stop(chat_id)
+        return {"ok": True}
+
+    @bridge_method
+    def claude_end(self, chat_id: str) -> dict[str, bool]:
+        """End a chat's Claude Code process: the reply and every agent in it stop."""
+        self.claude.end(chat_id)
         return {"ok": True}
 
     @bridge_method

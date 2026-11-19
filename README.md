@@ -375,9 +375,14 @@ into one line per step (click a line to see its output).
   Settings or the palette) makes **Windows** ask you to confirm, because Claude can read
   your Plain, Personal and AI-Notes files and send what it reads to Anthropic. The page
   cannot switch it on by itself, and `update_settings` refuses to.
-- **How it runs:** each message starts `claude -p` in your notes folder and the next
-  message resumes the same session. The page never names a program, an argument or a
-  permission rule; Python builds all of them.
+- **How it runs:** each chat runs one `claude -p` in your notes folder that stays open
+  between messages, so agents Claude starts in the background keep working after its
+  reply, and when one finishes Claude replies again by itself. You can keep chatting
+  while they work. The process closes after 15 minutes with nothing running, and the
+  next message resumes the same session. **Stop** ends the reply *and* the agents working
+  in that chat (Claude Code has no way to stop only the reply), so it asks first when
+  agents are running. The page never names a program, an argument or a permission rule;
+  Python builds all of them.
 - **Permissions:** Claude reads freely, but a write or a command it does not already
   trust is refused. The reply then ends with a **Claude needs your OK** card: *Allow and
   continue* allows that one file or command, *Allow every … in this chat* allows the
