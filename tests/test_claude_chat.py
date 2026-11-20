@@ -236,11 +236,67 @@ def test_tool_calls_and_their_results() -> None:
     assert len(res[0]["preview"]) < 900
 
 
-def test_a_sub_agents_chatter_is_ignored() -> None:
+def test_a_sub_agents_own_messages_are_not_drawn() -> None:
     tr = Translator()
     obj = json.loads(assistant([{"type": "text", "text": "inner"}]))
     obj["parent_tool_use_id"] = "toolu_x"
     assert tr.feed(obj) == []
+
+
+def task(subtype: str, **extra: Any) -> dict[str, Any]:
+    """A ``system`` task line shaped like Claude Code 2.1's."""
+    return {"type": "system", "subtype": subtype, "task_id": "a5749c51e2f0e47af", "session_id": SESSION,
+            "tool_use_id": "toolu_vrtx_01", **extra}
+
+
+def test_an_agent_is_followed_from_start_to_finish() -> None:
+    tr = Translator()
+    (started,) = tr.feed(task("task_started", description="Spike iText\nfork", subagent_type="general-purpose",
+                              is_backgrounded=True, task_type="local_agent", prompt="secret long prompt"))
+    assert started == {"kind": "agent", "id": "a5749c51e2f0e47af", "state": "running", "title": "Spike iText fork",
+                       "type": "general-purpose", "background": True}
+    (progress,) = tr.feed(task("task_progress", description="Reading a.txt", last_tool_name="Read",
+                               usage={"total_tokens": 9, "tool_uses": 3, "duration_ms": 1200}))
+    assert progress == {"kind": "agent", "id": "a5749c51e2f0e47af", "state": "running", "now": "Reading a.txt",
+                        "tools": 3, "ms": 1200}
+    (updated,) = tr.feed(task("task_updated", patch={"status": "completed", "end_time": 1}))
+    assert updated["state"] == "done"
+    (note,) = tr.feed(task("task_notification", status="completed", summary="x" * 900, output_file="C:/t/a.output",
+                           usage={"tool_uses": 4, "duration_ms": 2000}))
+    assert note["state"] == "done" and note["tools"] == 4 and len(note["now"]) <= 200
+    assert "output_file" not in note and "prompt" not in started  # paths and prompts stay out of the page
+
+
+def test_agent_states_and_background_commands() -> None:
+    tr = Translator()
+    for status, state in (("failed", "failed"), ("killed", "stopped"), ("running", "running"), ("error", "failed")):
+        assert tr.feed(task("task_notification", status=status))[0]["state"] == state
+    (cmd,) = tr.feed(task("task_started", description="dotnet test", task_type="local_bash"))
+    assert cmd["type"] == "command" and cmd["background"] is False
+
+
+def test_bad_task_lines_are_ignored() -> None:
+    tr = Translator()
+    for junk in (task("task_started", task_id="../x"), task("task_started", task_id=5), task("hook_started"),
+                 task("task_notification", status=None), task("task_updated", patch="done"),
+                 {"type": "system", "subtype": "init"}):
+        assert tr.feed(junk) == []
+
+
+def test_a_burst_of_agent_progress_reaches_the_page_as_its_latest_state(tmp_path: Path) -> None:
+    h = Harness(tmp_path, [reply(
+        line(task("task_started", description="List files", subagent_type="Explore")),
+        *[line(task("task_progress", description=f"Step {i}", usage={"tool_uses": i, "duration_ms": i}))
+          for i in range(1, 30)],
+        line(task("task_notification", status="completed", summary="Found 3")),
+        result(),
+    )])
+    h.send(None, "go")
+    agents = [e for e in h.events if e["kind"] == "agent"]
+    assert 1 <= len(agents) <= 31
+    assert any(e.get("title") == "List files" for e in agents)
+    assert agents[-1]["state"] == "done" and agents[-1]["now"] == "Found 3"
+    assert h.kinds()[-1] == "done"
 
 
 def test_junk_lines_are_ignored() -> None:
@@ -1273,11 +1329,11 @@ def test_always_rules_are_saved_listed_removed_and_survive_a_restart(tmp_path: P
 # ----------------------------------------------------------------------
 # One open process per chat: agents keep working between messages
 # ----------------------------------------------------------------------
-def init() -> bytes:
+def init_line() -> bytes:
     return line({"type": "system", "subtype": "init", "session_id": SESSION})
 
 
-def task(subtype: str, task_id: str = "a1", **extra: Any) -> bytes:
+def task_line(subtype: str, task_id: str = "a1", **extra: Any) -> bytes:
     return line({"type": "system", "subtype": subtype, "task_id": task_id, "session_id": SESSION, **extra})
 
 
@@ -1358,19 +1414,19 @@ def page_kinds(h: Harness) -> list[str]:
 
 
 def test_the_next_message_goes_into_the_same_open_process(tmp_path: Path) -> None:
-    live = LiveProcess([[init(), delta("a"), result()], [init(), delta("b"), result()]])
+    live = LiveProcess([[init_line(), delta("a"), result()], [init_line(), delta("b"), result()]])
     h = Harness(tmp_path, [live])
     chat_id = h.send(None, "one")["chat"]["id"]
     h.send(chat_id, "two")
     assert len(h.spawned) == 1 and live.messages() == ["one", "two"]
-    assert page_kinds(h) == ["text", "done"] and h.events[0]["text"] == "b"
+    assert page_kinds(h) == ["text", "done"] and first(h, "text")["text"] == "b"
     assert not live.closed and not live.killed
 
 
 def test_an_agent_that_finishes_after_the_reply_gets_a_reply_of_its_own(tmp_path: Path) -> None:
     live = LiveProcess([[
-        init(), assistant([{"type": "tool_use", "id": "t1", "name": "Agent", "input": {"description": "Check"}}]),
-        task("task_started", "a1", tool_use_id="t1", description="Check", is_backgrounded=True),
+        init_line(), assistant([{"type": "tool_use", "id": "t1", "name": "Agent", "input": {"description": "Check"}}]),
+        task_line("task_started", "a1", tool_use_id="t1", description="Check", is_backgrounded=True),
         line({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1",
                                                        "content": "Async agent launched"}]}}),
         delta("Started it."), result(),
@@ -1381,18 +1437,18 @@ def test_an_agent_that_finishes_after_the_reply_gets_a_reply_of_its_own(tmp_path
     assert row["running"] is False and row["agents"] == 1  # the reply ended, the agent did not
     h._done.clear()
     h.events.clear()
-    live.emit(task("task_progress", "a1", description="Reading a.md"))
-    live.emit(task("task_notification", "a1", status="completed", summary="done"), init())
+    live.emit(task_line("task_progress", "a1", description="Reading a.md"))
+    live.emit(task_line("task_notification", "a1", status="completed", summary="done"), init_line())
     assert eventually(lambda: h.manager.chats()[0]["running"])  # Claude is replying by itself
     live.emit(delta("The agent found it."), result())
     h.wait()
     assert page_kinds(h) == ["turn_start", "text", "done"]
-    assert h.events[0] == {"chat": chat_id, "kind": "turn_start", "auto": True}
+    assert {"chat": chat_id, "kind": "turn_start", "auto": True} in h.events
     assert h.manager.chats()[0]["agents"] == 0 and len(h.spawned) == 1
 
 
 def test_stop_interrupts_the_reply_and_keeps_the_process(tmp_path: Path) -> None:
-    live = LiveProcess([[init(), message_start(), delta("long")], [init(), delta("ok"), result()]])
+    live = LiveProcess([[init_line(), message_start(), delta("long")], [init_line(), delta("ok"), result()]])
     h = Harness(tmp_path, [live])
     chat_id = h.send(None, "write a lot", wait=False)["chat"]["id"]
     first(h, "text")
@@ -1409,7 +1465,7 @@ def test_stop_interrupts_the_reply_and_keeps_the_process(tmp_path: Path) -> None
 
 
 def test_stop_ends_a_process_that_does_not_stop(tmp_path: Path) -> None:
-    live = LiveProcess([[init(), delta("x")]], deaf=True)
+    live = LiveProcess([[init_line(), delta("x")]], deaf=True)
     h = Harness(tmp_path, [live])
     chat_id = h.send(None, "go", wait=False)["chat"]["id"]
     first(h, "text")
@@ -1419,8 +1475,8 @@ def test_stop_ends_a_process_that_does_not_stop(tmp_path: Path) -> None:
 
 
 def test_agents_still_running_when_the_process_ends_are_reported_gone(tmp_path: Path) -> None:
-    live = LiveProcess([[init(), task("task_started", "a1"), task("task_started", "b2"),
-                         task("task_updated", "b2", patch={"status": "completed"}), result()]])
+    live = LiveProcess([[init_line(), task_line("task_started", "a1"), task_line("task_started", "b2"),
+                         task_line("task_updated", "b2", patch={"status": "completed"}), result()]])
     h = Harness(tmp_path, [live])
     chat_id = h.send(None, "go")["chat"]["id"]
     assert h.manager.chats()[0]["agents"] == 1
@@ -1432,16 +1488,16 @@ def test_agents_still_running_when_the_process_ends_are_reported_gone(tmp_path: 
 
 
 def test_a_new_model_needs_a_new_process_but_not_while_an_agent_works(tmp_path: Path) -> None:
-    first_live = LiveProcess([[init(), result()], [init(), result()]])
-    second_live = LiveProcess([[init(), result()]])
+    first_live = LiveProcess([[init_line(), result()], [init_line(), result()]])
+    second_live = LiveProcess([[init_line(), result()]])
     h = Harness(tmp_path, [first_live, second_live])
     chat_id = h.send(None, "one")["chat"]["id"]
-    first_live.emit(task("task_started", "a1"))
+    first_live.emit(task_line("task_started", "a1"))
     assert eventually(lambda: h.manager.chats()[0]["agents"] == 1)
     h.manager.set_choice("haiku", "low")
     h.send(chat_id, "two")  # an agent is working: it stays in the old process
     assert len(h.spawned) == 1 and not first_live.closed
-    first_live.emit(task("task_notification", "a1", status="completed"))
+    first_live.emit(task_line("task_notification", "a1", status="completed"))
     assert eventually(lambda: h.manager.chats()[0]["agents"] == 0)
     h.send(chat_id, "three")
     assert len(h.spawned) == 2 and first_live.closed
@@ -1451,19 +1507,19 @@ def test_a_new_model_needs_a_new_process_but_not_while_an_agent_works(tmp_path: 
 
 
 def test_an_idle_process_closes_itself_but_not_while_an_agent_works(tmp_path: Path) -> None:
-    live = LiveProcess([[init(), task("task_started", "a1"), result()]])
-    h = Harness(tmp_path, [live, LiveProcess([[init(), result()]])], live_idle=0.2)
+    live = LiveProcess([[init_line(), task_line("task_started", "a1"), result()]])
+    h = Harness(tmp_path, [live, LiveProcess([[init_line(), result()]])], live_idle=0.2)
     chat_id = h.send(None, "go")["chat"]["id"]
     time.sleep(0.6)
     assert not live.closed  # its agent is still working
-    live.emit(task("task_notification", "a1", status="completed"))
+    live.emit(task_line("task_notification", "a1", status="completed"))
     assert eventually(lambda: live.closed)
     h.send(chat_id, "later")  # the next message starts a new process on the same session
     assert len(h.spawned) == 2 and "--resume" in h.spawned[1][0]
 
 
 def test_an_agents_question_still_pops_up_after_the_reply_ends(tmp_path: Path) -> None:
-    live = LiveProcess([[init(), task("task_started", "a1", is_backgrounded=True), result()]])
+    live = LiveProcess([[init_line(), task_line("task_started", "a1", is_backgrounded=True), result()]])
     h = Harness(tmp_path, [live])
     chat_id = h.send(None, "go")["chat"]["id"]
     thread, box = tool_asks(h.permit_root / chat_id, WRITE_REQ)
@@ -1474,7 +1530,7 @@ def test_an_agents_question_still_pops_up_after_the_reply_ends(tmp_path: Path) -
 
 
 def test_the_longest_idle_process_closes_to_make_room(tmp_path: Path) -> None:
-    lives = [LiveProcess([[init(), result()]]) for _ in range(3)]
+    lives = [LiveProcess([[init_line(), result()]]) for _ in range(3)]
     h = Harness(tmp_path, lives, max_live=2)
     h.send(None, "a")
     time.sleep(0.05)

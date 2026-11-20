@@ -463,6 +463,24 @@ function mockClaudeReply(chatId, text, retry = false) {
     : `You said: *${text.slice(0, 80)}*\n\nHere is what I found in your vault:\n\n- A note about **DATAINGEST-1234**\n- Two notes tagged \`review\`\n\n\`\`\`py\nprint("hello")\n\`\`\`\n`
   ).match(/\S+\s*/g);
   let t = 120;
+  if (!retry && /agent/i.test(text)) {
+    // Two agents: one finishes during the reply, one keeps working after it.
+    const a = `a${mockClaudeSeq}x`;
+    const b = `a${mockClaudeSeq}y`;
+    say('tool', { id: `t${mockClaudeSeq}a`, name: 'Agent', summary: 'Spike iTextSharp LGPL fork' }, t);
+    say('agent', { id: a, state: 'running', title: 'Spike iTextSharp LGPL fork', type: 'general-purpose', background: false }, t += 100);
+    say('agent', { id: b, state: 'running', title: 'Spike AutoMapper MIT fork', type: 'general-purpose', background: true }, t += 100);
+    const steps = ['Reading VerataShared.csproj', 'Running dotnet build', 'Finding iTextSharp usages', 'Running dotnet test'];
+    steps.forEach((now, i) => {
+      say('agent', { id: a, state: 'running', now, tools: i + 1, ms: (i + 1) * 900 }, t += 900);
+      say('agent', { id: b, state: 'running', now: `Searching Compass (${i + 1}/4)`, tools: i * 2 + 1, ms: (i + 1) * 900 }, t += 50);
+    });
+    say('agent', { id: a, state: 'done', now: 'Builds clean; 197/197 tests pass', tools: 9, ms: 4200 }, t += 600);
+    say('tool_result', { id: `t${mockClaudeSeq}a`, ok: true, preview: 'Builds clean; 197/197 tests pass' }, t += 50);
+    // After the reply's "done": the background one is still going, then finishes.
+    say('agent', { id: b, state: 'running', now: 'Running the CVE repro', tools: 11, ms: 9000 }, t + 2500);
+    say('agent', { id: b, state: 'done', now: 'No crash at 30,000 levels', tools: 12, ms: 12000 }, t + 5500);
+  }
   say('tool', { id: `t${mockClaudeSeq}`, name: 'Read', summary: 'plain/Shopping list.md' }, t);
   say('tool_result', { id: `t${mockClaudeSeq}`, ok: true, preview: '1\t# Shopping list\n2\t- [ ] Coffee beans' }, t += 400);
   for (const word of words) say('text', { text: word }, t += 45);

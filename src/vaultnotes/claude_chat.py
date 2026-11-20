@@ -10,8 +10,15 @@ it has been idle, with no agent running, for :data:`LIVE_IDLE_SECONDS`; the next
 message then starts a new one that resumes the same session.  Claude Code prints
 one JSON object per line (``--output-format stream-json``); this module turns
 those into the few events the page draws (``text``, ``tool``, ``tool_result``,
-``done``) and sends them as ``claude_event``, batched so a fast reply does not
-flood the window.
+``agent``, ``done``) and sends them as ``claude_event``, batched so a fast reply
+does not flood the window.
+
+Agents: a sub-agent's own messages are not drawn, but Claude Code reports each
+agent it starts (``task_started`` / ``task_progress`` / ``task_notification``),
+and those become ``agent`` events the page shows in a small panel: what each
+agent is, what it is doing now, how many tools it has used, and whether it
+finished.  The panel follows the agents, not the reply: a background agent can
+still be working after the reply that started it has ended.
 
 Stop interrupts the reply with Claude Code's own interrupt, which keeps the
 process (and the session) open; Claude Code also stops the agents running in
@@ -91,6 +98,11 @@ CLOSE_GRACE_SECONDS = 15
 #: Task statuses after which an agent (or background command) is no longer running.
 TASK_ENDED = frozenset({"completed", "failed", "killed", "stopped", "cancelled", "canceled", "error"})
 
+#: Agents Claude Code starts: the system events that say what each one is doing.
+TASK_SUBTYPES = frozenset({"task_started", "task_progress", "task_updated", "task_notification"})
+TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
+MAX_AGENT_TITLE_LENGTH = 120
+MAX_AGENT_LINE_LENGTH = 200
 CHAT_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 SESSION_ID_RE = re.compile(r"^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
 #: Long enough for MCP tools (``mcp__<server>__<tool>``); a server name may have hyphens.
@@ -365,6 +377,20 @@ def _one_line(value: Any, limit: int = MAX_SUMMARY_LENGTH) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+def task_state(status: Any) -> str | None:
+    """``running``, ``done``, ``failed`` or ``stopped`` for a Claude Code task status; None when unknown."""
+    if not isinstance(status, str) or not status:
+        return None
+    status = status.lower()
+    if status in ("pending", "running", "started", "in_progress"):
+        return "running"
+    if status in ("completed", "complete", "done", "success"):
+        return "done"
+    if "fail" in status or "error" in status:
+        return "failed"
+    return "stopped"  # killed, stopped, cancelled...
+
+
 def summarize_tool(name: str, tool_input: Any) -> str:
     """One line saying what a tool call does, for the collapsed row."""
     data = tool_input if isinstance(tool_input, dict) else {}
@@ -521,8 +547,10 @@ class Translator:
         session = obj.get("session_id")
         if isinstance(session, str) and SESSION_ID_RE.match(session):
             self.session_id = session
+        if kind == "system":
+            return self._task(obj)
         if obj.get("parent_tool_use_id"):
-            return []  # a sub-agent's own chatter; its tool call row is enough
+            return []  # a sub-agent's own chatter; the agent panel says what it is doing
         if kind == "stream_event":
             return self._stream(obj.get("event"))
         if kind == "assistant":
@@ -581,6 +609,48 @@ class Translator:
             if isinstance(block, dict) and block.get("type") == "tool_result"
             and isinstance(block.get("tool_use_id"), str)
         ]
+
+    def _task(self, obj: dict[str, Any]) -> list[dict[str, Any]]:
+        """An agent (or background command) Claude Code started, as one ``agent`` event.
+
+        Claude Code reports each one as ``task_started``, then ``task_progress``
+        (what it is doing now, in a few words), then ``task_updated`` /
+        ``task_notification`` when it ends.  Only short, cleaned fields go on.
+        """
+        subtype = obj.get("subtype")
+        task_id = obj.get("task_id")
+        if subtype not in TASK_SUBTYPES or not isinstance(task_id, str) or not TASK_ID_RE.match(task_id):
+            return []
+        event: dict[str, Any] = {"kind": "agent", "id": task_id}
+        if subtype == "task_started":
+            kind = obj.get("subagent_type") if isinstance(obj.get("subagent_type"), str) else ""
+            if not kind:
+                task_type = str(obj.get("task_type") or "")
+                kind = "command" if "bash" in task_type or "shell" in task_type else task_type
+            event.update({
+                "state": "running",
+                "title": _one_line(obj.get("description") or "Agent", MAX_AGENT_TITLE_LENGTH),
+                "type": _one_line(kind, 60),
+                "background": obj.get("is_backgrounded") is True,
+            })
+        elif subtype == "task_progress":
+            event["state"] = "running"
+            if isinstance(obj.get("description"), str) and obj["description"].strip():
+                event["now"] = _one_line(obj["description"], MAX_AGENT_LINE_LENGTH)
+        else:
+            patch = obj.get("patch") if isinstance(obj.get("patch"), dict) else {}
+            state = task_state(obj.get("status") if subtype == "task_notification" else patch.get("status"))
+            if state is None:
+                return []
+            event["state"] = state
+            if subtype == "task_notification" and isinstance(obj.get("summary"), str) and obj["summary"].strip():
+                event["now"] = _one_line(obj["summary"], MAX_AGENT_LINE_LENGTH)
+        usage = obj.get("usage") if isinstance(obj.get("usage"), dict) else {}
+        if isinstance(usage.get("tool_uses"), int) and usage["tool_uses"] >= 0:
+            event["tools"] = usage["tool_uses"]
+        if isinstance(usage.get("duration_ms"), int) and usage["duration_ms"] >= 0:
+            event["ms"] = usage["duration_ms"]
+        return [event]
 
     def _result(self, obj: dict[str, Any]) -> dict[str, Any]:
         self.finished = True
@@ -970,10 +1040,17 @@ class _Turn:
                 batch, self._pending = self._pending, []
                 ended = self._ended
             merged: list[dict[str, Any]] = []
+            agents: dict[str, int] = {}  # agent id -> its event in `merged`
             for event in batch:
                 if event["kind"] == "text" and merged and merged[-1]["kind"] == "text":
                     merged[-1] = {"kind": "text", "text": merged[-1]["text"] + event["text"]}
+                elif event["kind"] == "agent" and event["id"] in agents:
+                    # A burst of progress for one agent: the page only needs the latest.
+                    at = agents[event["id"]]
+                    merged[at] = {**merged[at], **event}
                 else:
+                    if event["kind"] == "agent":
+                        agents[event["id"]] = len(merged)
                     merged.append(event)
             for event in merged:
                 finished = event["kind"] == "done"

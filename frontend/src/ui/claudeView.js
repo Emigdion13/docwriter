@@ -69,6 +69,13 @@ export function createClaudeView({ onStateChanged, notify }) {
       </div>
       <button class="btn cl-jump" id="cl-jump" type="button" hidden>${icon('down', 14)}<span>Latest</span></button>
     </div>
+    <section class="cl-agents" id="cl-agents" aria-label="Agents" hidden>
+      <button class="cl-agents-h" id="cl-agents-h" type="button" aria-expanded="true" aria-controls="cl-agents-list">
+        <span class="cl-agents-dot"></span><span class="cl-agents-title" id="cl-agents-title"></span>
+        <span class="cl-agents-chev">${icon('down', 12)}</span>
+      </button>
+      <ul class="cl-agents-list" id="cl-agents-list" aria-live="polite"></ul>
+    </section>
     <form class="cl-composer" id="cl-composer" autocomplete="off">
       <textarea id="cl-input" rows="1" maxlength="100000" spellcheck="true"
         placeholder="Message Claude…  (Enter sends, Shift+Enter adds a line)" aria-label="Message Claude"></textarea>
@@ -112,12 +119,16 @@ export function createClaudeView({ onStateChanged, notify }) {
   const pickEl = root.querySelector('#cl-pick');
   const modelSel = root.querySelector('#cl-model');
   const effortSel = root.querySelector('#cl-effort');
+  const agentsEl = root.querySelector('#cl-agents');
+  const agentsHead = root.querySelector('#cl-agents-h');
+  const agentsTitle = root.querySelector('#cl-agents-title');
+  const agentsList = root.querySelector('#cl-agents-list');
 
   let info = { enabled: false, available: true, folder: '', chats: [], vertex: null, choice: null };
   let visible = false;
 
   /* A thread is one chat: { key, id, title, el, inner, running, loaded, stick, scrollTop,
-     draft, assistant, tools, cards, status }.  `id` is null until the first message is sent. */
+     draft, assistant, tools, cards, status, agents }.  `id` is null until the first message is sent. */
   const threads = [];
   let active = null;
   let threadSeq = 0;
@@ -156,6 +167,7 @@ export function createClaudeView({ onStateChanged, notify }) {
     footEl.textContent = info.enabled && info.folder ? `Runs in ${info.folder} · the Encrypted vault is kept out` : '';
     paintVertex();
     paintChoice();
+    paintAgents();
     updateJump();
     onStateChanged?.(publicState());
   }
@@ -214,6 +226,151 @@ export function createClaudeView({ onStateChanged, notify }) {
     thread.status = text;
     if (thread === active) statusEl.textContent = text;
   }
+
+  // --------------------------------------------------------------- agents
+  /* What each agent Claude started is doing.  Python sends `agent` events
+     (state, title, now, tools, ms); each chat keeps the latest per agent, and
+     the open chat's are drawn in a small panel above the message box.  The
+     panel stays until the next message, so a finished agent can still be read. */
+  const AGENT_ROWS = 6;
+  const AGENT_ICONS = { running: 'bot', done: 'check', failed: 'alert', stopped: 'stop' };
+  const AGENT_WORDS = { running: 'Working', done: 'Done', failed: 'Failed', stopped: 'Stopped' };
+  const AGENTS_KEY = 'vaultnotes.claude.agentsCollapsed';
+  let agentsCollapsed = false;
+  try { agentsCollapsed = localStorage.getItem(AGENTS_KEY) === '1'; } catch { /* private mode: fine */ }
+  let agentTimer = null;
+
+  const busyAgents = (thread) => [...thread.agents.values()].filter(a => a.state === 'running').length;
+
+  function updateAgent(thread, ev) {
+    if (typeof ev.id !== 'string' || !ev.id) return;
+    const now = Date.now();
+    let a = thread.agents.get(ev.id);
+    if (!a) {
+      a = { id: ev.id, title: 'Agent', type: '', background: false, now: '', tools: 0, state: 'running',
+        start: now, end: null, seq: thread.agents.size };
+      thread.agents.set(ev.id, a);
+    }
+    if (typeof ev.title === 'string' && ev.title) a.title = ev.title;
+    if (typeof ev.type === 'string') a.type = ev.type;
+    if (typeof ev.background === 'boolean') a.background = ev.background;
+    if (typeof ev.now === 'string' && ev.now) a.now = ev.now;
+    if (Number.isInteger(ev.tools)) a.tools = ev.tools;
+    if (Number.isInteger(ev.ms)) a.start = now - ev.ms; // Claude Code's own clock for this agent
+    if (ev.state in AGENT_WORDS) a.state = ev.state;
+    a.end = a.state === 'running' ? null : (a.end ?? now);
+    const busy = busyAgents(thread);
+    if (thread.running && busy) setStatus(thread, busy === 1 ? '1 agent working…' : `${busy} agents working…`);
+  }
+
+  /* Claude Code's process for this chat is gone (Stop ends it, or Python says
+     `agents_gone`), so an agent still marked running went with it.  A reply
+     that simply ends does not count: agents may keep working after it.  Any
+     later event for an agent puts it back to running. */
+  function endAgents(thread, why) {
+    for (const a of thread.agents.values()) {
+      if (a.state !== 'running') continue;
+      a.state = 'stopped';
+      a.end = Date.now();
+      a.now = why;
+    }
+  }
+
+  /* A new message: finished agents leave the panel, running ones stay. */
+  function clearFinishedAgents(thread) {
+    for (const [id, a] of thread.agents) if (a.state !== 'running') thread.agents.delete(id);
+  }
+
+  function elapsed(a) {
+    const s = Math.max(0, Math.floor(((a.end ?? Date.now()) - a.start) / 1000));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const ss = String(s % 60).padStart(2, '0');
+    return h ? `${h}:${String(m).padStart(2, '0')}:${ss}` : `${m}:${ss}`;
+  }
+
+  function agentRow(a) {
+    const li = document.createElement('li');
+    li.className = `cl-agent ${a.state}`;
+    li.dataset.id = a.id;
+    li.innerHTML = `
+      <span class="cl-agent-ic">${icon(AGENT_ICONS[a.state] || 'bot', 13)}</span>
+      <div class="cl-agent-main">
+        <div class="cl-agent-top"><span class="cl-agent-name"></span><span class="cl-agent-time"></span></div>
+        <div class="cl-agent-now"></div>
+        <div class="cl-agent-meta"></div>
+      </div>
+    `;
+    li.querySelector('.cl-agent-name').textContent = a.title;
+    li.querySelector('.cl-agent-time').textContent = elapsed(a);
+    li.querySelector('.cl-agent-now').textContent = a.now || (a.state === 'running' ? 'Starting…' : AGENT_WORDS[a.state]);
+    li.querySelector('.cl-agent-meta').textContent = [
+      a.type,
+      a.background ? 'background' : '',
+      a.tools ? `${a.tools} ${a.tools === 1 ? 'tool' : 'tools'}` : '',
+      a.state === 'running' ? '' : AGENT_WORDS[a.state]
+    ].filter(Boolean).join(' · ');
+    li.title = [a.title, a.now].filter(Boolean).join('\n');
+    return li;
+  }
+
+  function paintAgents() {
+    const list = active ? [...active.agents.values()] : [];
+    agentsEl.hidden = !info.enabled || !list.length;
+    if (agentsEl.hidden) {
+      stopAgentTimer();
+      return;
+    }
+    const busy = list.filter(a => a.state === 'running').length;
+    const failed = list.filter(a => a.state === 'failed').length;
+    const noun = (n) => (n === 1 ? 'agent' : 'agents');
+    agentsTitle.textContent = busy
+      ? `${busy} ${noun(busy)} working`
+      : `${list.length} ${noun(list.length)} finished${failed ? ` · ${failed} failed` : ''}`;
+    agentsEl.classList.toggle('busy', busy > 0);
+    agentsEl.classList.toggle('collapsed', agentsCollapsed);
+    agentsHead.setAttribute('aria-expanded', String(!agentsCollapsed));
+    // Working ones first, in the order they started; then the finished ones, newest first.
+    list.sort((x, y) => (x.state === 'running') !== (y.state === 'running')
+      ? (x.state === 'running' ? -1 : 1)
+      : (x.state === 'running' ? x.seq - y.seq : y.seq - x.seq));
+    const rows = list.slice(0, AGENT_ROWS).map(agentRow);
+    if (list.length > AGENT_ROWS) {
+      const more = document.createElement('li');
+      more.className = 'cl-agent-more';
+      more.textContent = `+${list.length - AGENT_ROWS} more`;
+      rows.push(more);
+    }
+    agentsList.replaceChildren(...rows);
+    if (busy && visible) startAgentTimer();
+    else stopAgentTimer();
+  }
+
+  /* Once a second, only the clocks of the working agents move. */
+  function startAgentTimer() {
+    if (agentTimer) return;
+    agentTimer = setInterval(() => {
+      if (!active || !visible) {
+        stopAgentTimer();
+        return;
+      }
+      for (const el of agentsList.querySelectorAll('.cl-agent.running')) {
+        const a = active.agents.get(el.dataset.id);
+        if (a) el.querySelector('.cl-agent-time').textContent = elapsed(a);
+      }
+    }, 1000);
+  }
+
+  function stopAgentTimer() {
+    clearInterval(agentTimer);
+    agentTimer = null;
+  }
+
+  agentsHead.addEventListener('click', () => {
+    agentsCollapsed = !agentsCollapsed;
+    try { localStorage.setItem(AGENTS_KEY, agentsCollapsed ? '1' : '0'); } catch { /* private mode: fine */ }
+    paintAgents();
+  });
 
   // ------------------------------------------------------------ scrolling
   function atBottom(thread) {
@@ -325,7 +482,8 @@ export function createClaudeView({ onStateChanged, notify }) {
   function buildThread(id, title) {
     const thread = {
       key: ++threadSeq, id, title: title || 'New chat', running: false, loaded: !id, stick: true, scrollTop: 0,
-      draft: '', assistant: null, tools: new Map(), cards: [], status: '', queue: [], settled: new Map()
+      draft: '', assistant: null, tools: new Map(), cards: [], status: '', queue: [], settled: new Map(),
+      agents: new Map()
     };
     thread.el = document.createElement('div');
     thread.el.className = 'cl-thread';
@@ -619,6 +777,7 @@ export function createClaudeView({ onStateChanged, notify }) {
   function finish(thread, ev) {
     thread.running = false;
     setStatus(thread, '');
+    if (ev.stopped) endAgents(thread, 'Stopped');
     closeAssistant(thread);
     // interrupted: Stop ended the reply; agents running in the background go on.
     if (ev.stopped || ev.interrupted) addNote(thread, 'Stopped.');
@@ -637,6 +796,8 @@ export function createClaudeView({ onStateChanged, notify }) {
       case 'text': appendText(thread, ev.text); break;
       case 'tool': addTool(thread, ev); break;
       case 'tool_result': toolResult(thread, ev); break;
+      case 'agent': if (!replaying) updateAgent(thread, ev); break;
+      case 'agents_gone': endAgents(thread, 'Ended when Claude Code closed'); break;
       case 'permission_auto':
         addNote(thread, `Refused without asking: ${ev.tool} ${ev.summary || ''}. ${ev.message || ''}`.trim(), 'error');
         break;
@@ -660,6 +821,7 @@ export function createClaudeView({ onStateChanged, notify }) {
           dropQueued(thread, item);
         }
         expireCards(thread);
+        clearFinishedAgents(thread);
         addUser(thread, String(ev.text || ''));
         thread.running = true;
         thread.stick = true;
@@ -987,6 +1149,7 @@ export function createClaudeView({ onStateChanged, notify }) {
       return true;
     }
     expireCards(thread);
+    clearFinishedAgents(thread);
     addUser(thread, text);
     thread.running = true;
     thread.stick = true;
