@@ -12,6 +12,8 @@ import DOMPurify from 'dompurify';
 
 import { bridge, events } from '../bridge.js';
 import { icon } from '../icons.js';
+import { projectDialog } from './claudeProjectDialog.js';
+import { confirmAction } from './dialogs.js';
 
 // The same sanitizing as a note's preview.
 const SANITIZE = {
@@ -43,7 +45,7 @@ export function createClaudeView({ onStateChanged, notify }) {
   root.className = 'ws-claude';
   root.innerHTML = `
     <div class="term-head">
-      <div class="crumb"><span class="crumb-dot"></span><span>Claude</span><span class="sep">/</span><span id="cl-where">New chat</span></div>
+      <div class="crumb"><span class="crumb-dot"></span><span>Claude</span><span class="sep">/</span><button class="cl-crumb-proj" id="cl-proj" type="button" hidden title="Edit this project"></button><span class="sep" id="cl-proj-sep" hidden>/</span><span id="cl-where">New chat</span></div>
       <div class="term-actions">
         <div class="cl-pick" id="cl-pick" hidden>
           <select id="cl-model" aria-label="Model" title="Model for the next message"></select>
@@ -61,9 +63,14 @@ export function createClaudeView({ onStateChanged, notify }) {
     </div>
     <div class="cl-stage" id="cl-stage">
       <div class="cl-start" id="cl-start">
-        <div class="term-off-ic">${icon('sparkle', 40)}</div>
-        <h2>Ask Claude about your vault</h2>
-        <p>Claude reads your notes and writes to AI-Notes. It asks before it changes anything else.</p>
+        <div class="term-off-ic" id="cl-start-ic">${icon('sparkle', 40)}</div>
+        <h2 id="cl-start-h">Ask Claude about your vault</h2>
+        <p id="cl-start-p">Claude reads your notes and writes to AI-Notes. It asks before it changes anything else.</p>
+        <div class="cl-proj-card" id="cl-proj-card" hidden>
+          <div class="cl-proj-card-h"><span>Instructions</span>
+            <button class="btn small" id="cl-proj-edit" type="button">${icon('edit', 13)}<span>Edit</span></button></div>
+          <p class="cl-proj-ins" id="cl-proj-ins"></p>
+        </div>
         <div class="cl-starters" id="cl-starters"></div>
       </div>
       <button class="btn cl-jump" id="cl-jump" type="button" hidden>${icon('down', 14)}<span>Latest</span></button>
@@ -112,11 +119,16 @@ export function createClaudeView({ onStateChanged, notify }) {
   const modelSel = root.querySelector('#cl-model');
   const effortSel = root.querySelector('#cl-effort');
 
-  let info = { enabled: false, available: true, folder: '', chats: [], vertex: null, choice: null };
+  const projEl = root.querySelector('#cl-proj');
+  const projSep = root.querySelector('#cl-proj-sep');
+  const projCard = root.querySelector('#cl-proj-card');
+
+  let info = { enabled: false, available: true, folder: '', chats: [], projects: [], vertex: null, choice: null };
   let visible = false;
 
-  /* A thread is one chat: { key, id, title, el, inner, running, loaded, stick, scrollTop,
-     draft, assistant, tools, cards, status }.  `id` is null until the first message is sent. */
+  /* A thread is one chat: { key, id, title, project, el, inner, running, loaded, stick, scrollTop,
+     draft, assistant, tools, cards, status }.  `id` is null until the first message is sent;
+     `project` is the project a new chat goes in (Python keeps it once the chat exists). */
   const threads = [];
   let active = null;
   let threadSeq = 0;
@@ -124,6 +136,7 @@ export function createClaudeView({ onStateChanged, notify }) {
   let replaying = false; // history is being drawn: repaint once at the end
 
   const byChat = (id) => (id ? threads.find(t => t.id === id) : undefined);
+  const projectOf = (id) => (id ? info.projects.find(p => p.id === id) : undefined);
 
   // ---------------------------------------------------------------- state
   function publicState() {
@@ -131,9 +144,28 @@ export function createClaudeView({ onStateChanged, notify }) {
       enabled: info.enabled,
       available: info.available,
       chats: info.chats,
+      projects: info.projects || [],
       running: info.chats.filter(c => c.running).length,
-      activeId: active?.id || null
+      activeId: active?.id || null,
+      activeProject: (active && projectOf(active.project)?.id) || null
     };
+  }
+
+  /* The project of the open chat: in the header, and on a new chat's start screen. */
+  function paintProject(empty) {
+    const project = info.enabled ? projectOf(active?.project) : undefined;
+    projEl.hidden = projSep.hidden = !project;
+    projEl.textContent = project?.name || '';
+    projCard.hidden = !project || !empty;
+    root.querySelector('#cl-start-h').textContent = project ? project.name : 'Ask Claude about your vault';
+    root.querySelector('#cl-start-p').textContent = project
+      ? 'A new chat in this project. Claude starts it with the instructions below.'
+      : 'Claude reads your notes and writes to AI-Notes. It asks before it changes anything else.';
+    root.querySelector('#cl-start-ic').innerHTML = icon(project ? 'folder' : 'sparkle', 40);
+    const ins = root.querySelector('#cl-proj-ins');
+    ins.textContent = project?.instructions || 'No instructions yet. Add some to tell Claude how to work here.';
+    ins.classList.toggle('is-empty', !project?.instructions);
+    root.querySelector('#cl-starters').hidden = !!project;
   }
 
   function paint() {
@@ -144,6 +176,7 @@ export function createClaudeView({ onStateChanged, notify }) {
     const t = active;
     const empty = !!t && !t.inner.childElementCount;
     startEl.hidden = !(info.enabled && empty);
+    paintProject(empty);
     statusEl.textContent = t?.status || '';
     // While Claude replies, Send queues the message for its next step.
     sendBtn.title = t?.running ? 'Queue for Claude\'s next step (Enter)' : 'Send (Enter)';
@@ -321,9 +354,9 @@ export function createClaudeView({ onStateChanged, notify }) {
   });
 
   // -------------------------------------------------------------- messages
-  function buildThread(id, title) {
+  function buildThread(id, title, project = null) {
     const thread = {
-      key: ++threadSeq, id, title: title || 'New chat', running: false, loaded: !id, stick: true, scrollTop: 0,
+      key: ++threadSeq, id, title: title || 'New chat', project, running: false, loaded: !id, stick: true, scrollTop: 0,
       draft: '', assistant: null, tools: new Map(), cards: [], status: '', queue: [], settled: new Map()
     };
     thread.el = document.createElement('div');
@@ -882,8 +915,66 @@ export function createClaudeView({ onStateChanged, notify }) {
     const res = await bridge.claude_state();
     if (res?.error) return;
     info = { ...info, ...res };
+    syncProjects();
     paint();
   }
+
+  /* Python owns which project a chat is in: follow it, and let go of deleted projects. */
+  function syncProjects() {
+    for (const t of threads) {
+      if (t.id) {
+        const row = info.chats.find(c => c.id === t.id);
+        if (row) t.project = row.project || null;
+      } else if (t.project && !projectOf(t.project)) {
+        t.project = null;
+      }
+    }
+  }
+
+  /** Create a project (no id) or edit one.  A new project opens a new chat in it. */
+  async function editProject(projectId = null) {
+    if (!info.enabled) return null;
+    const project = projectOf(projectId) || null;
+    if (projectId && !project) return null;
+    const answer = await projectDialog({ project });
+    if (!answer) return null;
+    if (answer.action === 'delete') return deleteProject(project.id);
+    const res = await bridge.claude_project_save(project?.id || null, answer.name, answer.instructions);
+    if (res?.error) {
+      notify?.(res.message || 'The project could not be saved.');
+      return null;
+    }
+    info.projects = res.projects || info.projects;
+    if (!project) newChat(res.project.id);
+    paint();
+    return res.project;
+  }
+
+  async function deleteProject(projectId) {
+    const project = projectOf(projectId);
+    if (!project) return null;
+    const ok = await confirmAction({
+      title: `Delete “${project.name}”?`,
+      message: 'Its instructions are deleted. Its chats stay in the list, as ordinary chats.',
+      confirmLabel: 'Delete project',
+      danger: true,
+      iconName: 'trash'
+    });
+    if (!ok) return null;
+    const res = await bridge.claude_project_delete(projectId);
+    if (res?.error) {
+      notify?.(res.message || 'The project could not be deleted.');
+      return null;
+    }
+    info.projects = res.projects || [];
+    if (res.chats) info.chats = res.chats;
+    syncProjects();
+    paint();
+    return true;
+  }
+
+  projEl.onclick = () => { if (active?.project) editProject(active.project); };
+  root.querySelector('#cl-proj-edit').onclick = () => { if (active?.project) editProject(active.project); };
 
   function show_(thread) {
     if (active && active !== thread) {
@@ -904,11 +995,14 @@ export function createClaudeView({ onStateChanged, notify }) {
     });
   }
 
-  function newChat() {
+  /** A blank chat, in `projectId` when given (the chat column's project view). */
+  function newChat(projectId = null) {
     if (!info.enabled) return null;
+    const project = projectOf(projectId)?.id || null;
     // An empty draft is reused instead of piling up.
     const blank = threads.find(t => !t.id && !t.inner.childElementCount && !t.running);
-    const thread = blank || buildThread(null, 'New chat');
+    const thread = blank || buildThread(null, 'New chat', project);
+    thread.project = project;
     show_(thread);
     return thread;
   }
@@ -919,7 +1013,7 @@ export function createClaudeView({ onStateChanged, notify }) {
     if (!thread) {
       const row = info.chats.find(c => c.id === id);
       if (!row) return;
-      thread = buildThread(id, row.title);
+      thread = buildThread(id, row.title, row.project || null);
       thread.loaded = false;
     }
     show_(thread);
@@ -986,7 +1080,7 @@ export function createClaudeView({ onStateChanged, notify }) {
     thread.draft = '';
     autosize();
     paint();
-    const res = await bridge.claude_send(thread.id, text);
+    const res = await bridge.claude_send(thread.id, text, thread.id ? null : thread.project);
     if (res?.error) {
       thread.running = false;
       setStatus(thread, '');
@@ -1008,6 +1102,7 @@ export function createClaudeView({ onStateChanged, notify }) {
       return true;
     }
     thread.title = res.chat.title || thread.title;
+    thread.project = res.chat.project || null;
     if (!thread.id) {
       thread.id = res.chat.id;
       for (const ev of early.get(thread.id) || []) handle(thread, ev);
@@ -1054,7 +1149,8 @@ export function createClaudeView({ onStateChanged, notify }) {
     }
   });
 
-  root.querySelector('#cl-new-chat').onclick = () => { newChat(); };
+  // A new chat stays in the open chat's project, like Ctrl+Shift+T in a project.
+  root.querySelector('#cl-new-chat').onclick = () => { newChat(active?.project || null); };
   root.querySelector('#cl-rules').onclick = () => openRules();
   root.querySelector('#cl-enable').onclick = () => enable();
 
@@ -1078,6 +1174,7 @@ export function createClaudeView({ onStateChanged, notify }) {
     const res = await bridge.claude_state();
     if (res?.error) return publicState();
     info = { ...info, ...res };
+    syncProjects();
     // A reloaded page: Claude may still be waiting on pop-ups.
     for (const ev of res.asks || []) enqueueAsk(ev);
     paint();
@@ -1101,6 +1198,7 @@ export function createClaudeView({ onStateChanged, notify }) {
     await bridge.claude_disable();
     info.enabled = false;
     info.chats = [];
+    info.projects = [];
     for (const t of threads.splice(0)) t.el.remove();
     active = null;
     early.clear();
@@ -1117,6 +1215,8 @@ export function createClaudeView({ onStateChanged, notify }) {
     openChat,
     forget,
     stop,
+    editProject,
+    deleteProject,
 
     async show() {
       visible = true;

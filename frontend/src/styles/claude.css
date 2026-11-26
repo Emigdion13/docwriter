@@ -37,7 +37,8 @@
   opacity: .5;
 }
 
-.ws-claude [hidden] {
+.ws-claude [hidden],
+.claudelist [hidden] {
   display: none !important;
 }
 
@@ -742,4 +743,152 @@ pre:hover > .cl-copy,
   .cl-tool.running .cl-tool-ic {
     animation: none;
   }
+}
+
+/* ---- Projects ---- */
+/* The project in the header: a quiet button that opens its settings. */
+.ws-claude .cl-crumb-proj {
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: 40%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--claude);
+  font: inherit;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.ws-claude .cl-crumb-proj:hover {
+  text-decoration: underline;
+}
+
+/* A new chat in a project shows the instructions it will start with. */
+.cl-proj-card {
+  width: min(520px, 100%);
+  margin-top: 6px;
+  padding: 12px 14px;
+  border-radius: var(--r-card);
+  border: 1px solid color-mix(in srgb, var(--claude) 30%, var(--glass-border));
+  background: var(--glass);
+  text-align: left;
+}
+
+.cl-proj-card-h {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+  font: 600 10.5px/1 var(--font-mono);
+  letter-spacing: .12em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.cl-proj-card-h .btn {
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.cl-start p.cl-proj-ins {
+  max-width: none;
+  max-height: 160px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text);
+}
+
+.cl-start p.cl-proj-ins.is-empty {
+  color: var(--faint);
+  font-style: italic;
+}
+
+/* The chat column: Projects and Chats sections, and a project's own view. */
+.claudelist .nl-head {
+  gap: 6px;
+}
+
+.claudelist .cl-head-txt {
+  flex: 1;
+  min-width: 0;
+}
+
+.claudelist #cl-head-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.claudelist .cmd-sec-h .cl-new-proj {
+  margin-left: auto;
+  width: 22px;
+  height: 22px;
+}
+
+.cl-proj-ic {
+  color: var(--claude);
+}
+
+.cl-proj-row .cl-proj-edit {
+  opacity: 0;
+}
+
+.cl-proj-row:hover .cl-proj-edit,
+.cl-proj-row:focus-within .cl-proj-edit {
+  opacity: 1;
+}
+
+/* Create or edit a project */
+.cl-project-dialog {
+  width: min(560px, calc(100vw - 32px));
+  text-align: left;
+}
+
+.cl-project-dialog .field {
+  display: block;
+  margin: 14px 0 0;
+}
+
+.cl-project-dialog textarea {
+  display: block;
+  width: 100%;
+  min-height: 160px;
+  max-height: 50vh;
+  resize: vertical;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--glass);
+  border: 1px solid var(--glass-border);
+  color: var(--text);
+  font: 400 13px/1.5 var(--font-ui);
+  outline: none;
+}
+
+.cl-project-dialog textarea:focus,
+.cl-project-dialog input:focus {
+  border-color: color-mix(in srgb, var(--claude) 55%, transparent);
+}
+
+.cl-project-count {
+  display: block;
+  margin-top: 4px;
+  font: 400 11px/1 var(--font-mono);
+  font-style: normal;
+  color: var(--faint);
+  text-align: right;
+}
+
+.cl-project-dialog .dlg-actions {
+  margin-top: 18px;
+}
+
+/* Delete sits on the left, away from Save. */
+.cl-project-dialog .cl-project-del {
+  margin-right: auto;
 }

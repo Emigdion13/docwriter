@@ -111,12 +111,22 @@ class FakeProcess:
         self._killed.set()
 
 
+def settings_of(argv: list[str]) -> dict[str, Any]:
+    """What ``--settings`` holds: a file path or inline JSON; ``{}`` without it."""
+    if "--settings" not in argv:
+        return {}
+    value = argv[argv.index("--settings") + 1]
+    return json.loads(value if value.lstrip().startswith("{") else Path(value).read_text(encoding="utf-8"))
+
+
 class Harness:
     """A manager with a fake spawn; ``replies`` is what each next process prints."""
 
     def __init__(self, tmp_path: Path, replies: list[FakeProcess]) -> None:
         self.events: list[dict[str, Any]] = []
         self.spawned: list[tuple[list[str], str, FakeProcess]] = []
+        #: ``--settings`` of each spawn, read when it started (the file is rewritten each turn).
+        self.settings: list[dict[str, Any]] = []
         self.changes = 0
         self._replies = list(replies)
         self._done = threading.Event()
@@ -142,6 +152,7 @@ class Harness:
     def _spawn(self, argv: list[str], cwd: str, env: dict[str, str]) -> FakeProcess:
         proc = self._replies.pop(0)
         self.spawned.append((argv, cwd, proc))
+        self.settings.append(settings_of(argv))
         return proc
 
     def send(self, chat_id: Any, text: Any, wait: bool = True) -> dict[str, Any]:
@@ -502,7 +513,8 @@ def test_allow_adds_a_rule_and_resumes(tmp_path: Path) -> None:
     h.manager.allow(chat_id, ["t7"], "exact", cwd=h.root, encrypted_dir=h.encrypted, notes_root=h.root)
     h.wait()
     argv, _, proc = h.spawned[1]
-    assert argv[argv.index("--allowedTools") + 1] == "Edit(C:/notes/ai-notes/x.md)"
+    assert h.settings[1]["permissions"]["allow"] == ["Edit(C:/notes/ai-notes/x.md)"]
+    assert "--allowedTools" not in argv
     assert argv[argv.index("--resume") + 1] == SESSION
     assert b"retry" in proc.stdin.data and b"C:/notes/ai-notes/x.md" in proc.stdin.data
 
@@ -514,7 +526,7 @@ def test_allow_a_whole_tool_for_the_chat(tmp_path: Path) -> None:
     h.manager.allow(chat_id, ["t8"], "tool", cwd=h.root, encrypted_dir=h.encrypted, notes_root=h.root)
     h.wait()
     h.send(chat_id, "again")
-    assert "PowerShell" in h.spawned[2][0]  # still allowed on the next message
+    assert "PowerShell" in h.settings[2]["permissions"]["allow"]  # still allowed on the next message
 
 
 @pytest.mark.parametrize("ids,scope,code", [
@@ -639,14 +651,14 @@ def saved(tmp_path: Path) -> dict[str, Any]:
 
 def test_the_claude_space_is_off_by_default(tmp_path: Path) -> None:
     cfg = Config(settings_path=tmp_path / "settings.json", auto_init_folders=False)
-    assert cfg.data["claude"] == {"enabled": False, "chats": []}
+    assert cfg.data["claude"] == {"enabled": False, "chats": [], "projects": []}
 
 
 def test_damaged_claude_settings_are_repaired(tmp_path: Path) -> None:
     path = tmp_path / "settings.json"
     path.write_text(json.dumps({"claude": {"enabled": "yes", "chats": "x"}}), encoding="utf-8")
     cfg = Config(settings_path=path, auto_init_folders=False)
-    assert cfg.data["claude"] == {"enabled": False, "chats": []}
+    assert cfg.data["claude"] == {"enabled": False, "chats": [], "projects": []}
 
 
 def test_update_settings_cannot_switch_it_on(tmp_path: Path) -> None:
@@ -890,7 +902,49 @@ def test_every_turn_registers_the_queue_hook(tmp_path: Path) -> None:
     assert "--settings" not in build_args("claude", session_id=None, allowed=[], denied=[], prompt="p")
     h = Harness(tmp_path, [reply(delta("a"), result())])
     chat_id = h.send(None, "hi")["chat"]["id"]
-    assert (h.queue_root / chat_id).as_posix() in h.spawned[0][0][h.spawned[0][0].index("--settings") + 1]
+    hooks = h.settings[0]["hooks"]["PostToolUse"][0]["hooks"]
+    assert hooks[0]["args"][-1] == (h.queue_root / chat_id).as_posix()
+
+
+def test_rules_go_in_a_settings_file_so_the_command_line_stays_short(tmp_path: Path) -> None:
+    """Windows refuses a command line over 32,767 characters (WinError 206, shown as FileNotFoundError)."""
+    file = tmp_path / "s" / "chat.json"
+    rules = {f"Bash(az devops invoke --area git --resource pullRequests --route-parameters id={i} " + "x" * 400 + ")"
+             for i in range(300)}
+    argv = build_args("claude", session_id=None, allowed=rules, denied=["Read(C:/v/**)"], prompt="p",
+                      queue_folder=tmp_path / "q", settings_file=file)
+    assert "--allowedTools" not in argv
+    assert len(subprocess.list2cmdline(argv)) < 2_000
+    assert argv[argv.index("--settings") + 1] == str(file)
+    saved = json.loads(file.read_text(encoding="utf-8"))
+    assert saved["permissions"]["allow"] == sorted(rules)
+    assert saved["hooks"]["PostToolUse"][0]["hooks"][0]["args"][-1] == (tmp_path / "q").as_posix()
+    # The Encrypted-vault deny rules never move off the command line.
+    assert argv[argv.index("--disallowedTools") + 1:] == ["Read(C:/v/**)"]
+    assert not list(file.parent.glob("*.tmp"))
+
+
+def test_a_long_always_list_still_starts_claude(tmp_path: Path) -> None:
+    h = Harness(tmp_path, [reply(delta("a"), result())])
+    h.manager.load_always([f"Edit(C:/notes/ai-notes/{i:03}-" + "n" * 200 + ".md)" for i in range(234)])
+    chat_id = h.send(None, "hi")["chat"]["id"]
+    argv = h.spawned[0][0]
+    assert len(subprocess.list2cmdline(argv)) < 32_767 and "--allowedTools" not in argv
+    assert len(h.settings[0]["permissions"]["allow"]) == 234
+    file = h.manager.settings_root / f"{chat_id}.json"
+    assert file.is_file() and file.parent == tmp_path / "claude-settings"
+    h.manager.forget(chat_id)
+    assert not file.exists()
+
+
+def test_rules_fall_back_to_the_command_line_when_the_settings_file_cannot_be_written(tmp_path: Path) -> None:
+    h = Harness(tmp_path, [reply(delta("a"), result())])
+    (tmp_path / "claude-settings").write_text("a file where the folder should be", encoding="utf-8")
+    h.manager.load_always(["Edit(C:/n/a.md)"])
+    h.send(None, "hi")
+    argv = h.spawned[0][0]
+    assert argv[argv.index("--allowedTools") + 1:argv.index("--disallowedTools")] == ["Edit(C:/n/a.md)"]
+    assert "hooks" in h.settings[0]
 
 
 def test_a_message_the_hook_takes_is_reported_delivered(tmp_path: Path) -> None:
@@ -1087,8 +1141,7 @@ def test_a_question_pops_up_and_always_allow_saves_the_exact_rule(tmp_path: Path
     h.wait()
     # Every later turn starts with it allowed, so Claude Code does not even ask.
     h.send(chat_id, "again")
-    argv = h.spawned[1][0]
-    assert "Edit(C:/n/a.md)" in argv[argv.index("--allowedTools") + 1:]
+    assert "Edit(C:/n/a.md)" in h.settings[1]["permissions"]["allow"]
 
 
 def test_allow_for_the_chat_answers_the_next_question_without_a_pop_up(tmp_path: Path) -> None:
@@ -1235,3 +1288,97 @@ def test_always_rules_are_saved_listed_removed_and_survive_a_restart(tmp_path: P
     # The page cannot write rules any other way.
     assert again.update_settings({"claude": {"always": ["PowerShell"]}})["error"] == "invalid_settings"
     assert again.claude_permission(chat_id, "1-0000000a", "once")["error"] == "not_found"
+
+
+# ----------------------------------------------------------------------
+# Projects: a name and instructions that every chat in it starts with
+# ----------------------------------------------------------------------
+def test_a_new_chat_in_a_project_gets_its_instructions(tmp_path: Path) -> None:
+    h = Harness(tmp_path, [reply(delta("a"), result()), reply(delta("b"), result()), reply(delta("c"), result())])
+    project = h.manager.save_project(None, "  Data ingest  ", "Answer in Spanish.\r\nUse ticket titles.")
+    assert project["name"] == "Data ingest" and project["instructions"] == "Answer in Spanish.\nUse ticket titles."
+    chat_id = h.manager.send(None, "hi", cwd=h.root, encrypted_dir=h.encrypted, notes_root=h.root,
+                             project_id=project["id"])["chat"]["id"]
+    h.wait()
+    prompt = h.spawned[0][0][h.spawned[0][0].index("--append-system-prompt") + 1]
+    assert prompt.startswith("You are running in the Claude space")  # the app's rules come first
+    assert 'project "Data ingest"' in prompt and "Answer in Spanish." in prompt
+    assert h.manager.chats()[0]["project"] == project["id"]
+    assert h.manager.projects()[0]["chats"] == 1
+    # The next message in that chat keeps the project, even without naming it.
+    h.send(chat_id, "again")
+    assert "Answer in Spanish." in h.spawned[1][0][h.spawned[1][0].index("--append-system-prompt") + 1]
+    # A chat outside the project gets no instructions.
+    h.send(None, "plain")
+    assert "Answer in Spanish." not in h.spawned[2][0][h.spawned[2][0].index("--append-system-prompt") + 1]
+
+
+def test_editing_a_project_changes_the_next_message(tmp_path: Path) -> None:
+    h = Harness(tmp_path, [reply(delta("a"), result()), reply(delta("b"), result())])
+    project = h.manager.save_project(None, "P", "Old rule.")
+    chat_id = h.manager.send(None, "hi", cwd=h.root, encrypted_dir=h.encrypted, notes_root=h.root,
+                             project_id=project["id"])["chat"]["id"]
+    h.wait()
+    h.manager.save_project(project["id"], "P2", "New rule.")
+    h.send(chat_id, "again")
+    prompt = h.spawned[1][0][h.spawned[1][0].index("--append-system-prompt") + 1]
+    assert "New rule." in prompt and "Old rule." not in prompt and 'project "P2"' in prompt
+
+
+def test_project_input_is_checked(tmp_path: Path) -> None:
+    h = Harness(tmp_path, [])
+    with pytest.raises(ClaudeError):
+        h.manager.save_project(None, "   ", "")
+    with pytest.raises(ClaudeError):
+        h.manager.save_project(None, "P", "x" * 8_001)
+    with pytest.raises(ClaudeError):
+        h.manager.save_project("f" * 32, "P", "")
+    with pytest.raises(ClaudeError):
+        h.manager.delete_project("f" * 32)
+    with pytest.raises(ClaudeError):
+        h.manager.send(None, "hi", cwd=h.root, encrypted_dir=h.encrypted, notes_root=h.root, project_id="f" * 32)
+    assert h.spawned == [] and h.manager.chats() == []
+    assert h.manager.save_project(None, "Bell\x07 name", "keep\ttabs\x00")["instructions"] == "keep\ttabs"
+
+
+def test_deleting_a_project_keeps_its_chats(tmp_path: Path) -> None:
+    h = Harness(tmp_path, [reply(delta("a"), result())])
+    project = h.manager.save_project(None, "P", "rule")
+    h.manager.send(None, "hi", cwd=h.root, encrypted_dir=h.encrypted, notes_root=h.root, project_id=project["id"])
+    h.wait()
+    h.manager.delete_project(project["id"])
+    assert h.manager.projects() == []
+    assert len(h.manager.chats()) == 1 and h.manager.chats()[0]["project"] is None
+    assert "project" not in h.manager.dump()[0]
+
+
+def test_projects_survive_a_restart_and_bad_entries_are_dropped(tmp_path: Path) -> None:
+    api = make_api(tmp_path, FakeWindow())
+    h = Harness(tmp_path, [reply(delta("ok"), result())])
+    api.claude = ClaudeManager(h._emit, api._claude_chats_changed, spawn=h._spawn, find=lambda: "claude")
+    api.claude_enable()
+    project = api.claude_project_save(None, "Tickets", "Use the title style.")["project"]
+    chat_id = api.claude_send(None, "Hello", project["id"])["chat"]["id"]
+    h.wait()
+    assert eventually(lambda: saved(tmp_path)["chats"])
+    assert saved(tmp_path)["projects"][0]["name"] == "Tickets"
+    again = make_api(tmp_path, FakeWindow())
+    assert [p["id"] for p in again.claude.projects()] == [project["id"]]
+    assert again.claude.chats()[0]["id"] == chat_id and again.claude.chats()[0]["project"] == project["id"]
+    assert again.claude_state()["projects"][0]["chats"] == 1
+    # Deleting it through the Api leaves the chat, out of the project.
+    out = again.claude_project_delete(project["id"])
+    assert out["projects"] == [] and out["chats"][0]["project"] is None
+
+    manager = ClaudeManager(lambda *_: None)
+    manager.load_projects([{"id": "a" * 32, "name": "Ok"}, {"id": "short", "name": "x"}, {"id": "b" * 32, "name": ""},
+                           "junk", {"id": "c" * 32, "name": 5}])
+    assert [p["id"] for p in manager.projects()] == ["a" * 32]
+    manager.load([{"id": "d" * 32, "session": SESSION, "title": "t", "project": "e" * 32}])
+    assert manager.chats()[0]["project"] is None  # its project is not there
+
+
+def test_projects_need_the_claude_space_on(tmp_path: Path) -> None:
+    api = make_api(tmp_path, FakeWindow())
+    assert api.claude_project_save(None, "P", "")["error"] == "claude_off"
+    assert api.claude_state()["projects"] == []

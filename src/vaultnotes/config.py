@@ -92,6 +92,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "claude": {
         "enabled": False,
         "chats": [],
+        "projects": [],
     },
     # The VM server: VaultNotes as an MCP server on the Hyper-V Default Switch.
     # Off until the user allows it in a native Windows dialog (api.mcp_enable).
@@ -322,6 +323,8 @@ class Config:
             ("sql", "enabled"): isinstance(sql.get("enabled"), bool),
             ("claude", "enabled"): isinstance(claude.get("enabled"), bool),
             ("claude", "chats"): isinstance(claude.get("chats"), list),
+            # Older settings have no projects yet: that is fine, not a reset.
+            ("claude", "projects"): isinstance(claude.get("projects", []), list),
             ("mcp", "enabled"): isinstance(self.data["mcp"].get("enabled"), bool),
         }
         for (block, key), ok in checks.items():

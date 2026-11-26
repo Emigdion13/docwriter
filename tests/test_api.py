@@ -630,6 +630,8 @@ BRIDGE_SURFACE = [
     "claude_always_remove",
     "claude_history",
     "claude_forget",
+    "claude_project_save",
+    "claude_project_delete",
     "claude_set_choice",
     "render_chat",
     # Extra: the Editor space (tests/test_text_editor.py covers what they do).

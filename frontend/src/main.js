@@ -2079,6 +2079,14 @@ async function getPaletteCommands() {
     ] : []),
     ...(cl.enabled ? [
       { label: 'Claude: New chat', hint: state.claudeMode ? 'Ctrl Shift T' : undefined, icon: 'plus', colorVar: '--claude', run: async () => { await enterClaudeMode(); claudeView.newChat(); } },
+      { label: 'Claude: New project…', icon: 'folder', colorVar: '--claude', run: async () => { await enterClaudeMode(); const p = await claudeView.editProject(null); if (p) claudeList.showProject(p.id, true); } },
+      ...(cl.projects || []).slice(0, 8).map(p => ({
+        label: `Claude project: ${p.name}`,
+        sub: 'new chat in this project',
+        icon: 'folder',
+        colorVar: '--claude',
+        run: async () => { await enterClaudeMode(); claudeList.showProject(p.id); }
+      })),
       ...(cl.running ? [{ label: 'Claude: Stop the reply', icon: 'stop', colorVar: '--claude', run: () => claudeView.stop() }] : []),
       ...cl.chats.slice(0, 8).map(c => ({
         label: `Claude: ${c.title || 'Chat'}`,
@@ -2411,7 +2419,7 @@ function setupShortcuts() {
     }
     if (state.claudeMode && mod && e.shiftKey && key === 't') {
       e.preventDefault();
-      claudeView.newChat();
+      claudeView.newChat(claudeList?.project());
       return;
     }
     if (state.sqlMode || state.vtMode) {
@@ -2713,8 +2721,14 @@ async function init() {
   // sits in the workspace; CSS shows them only in Claude mode.
   claudeList = createClaudeList({
     onOpen: (id) => claudeView.openChat(id),
-    onNew: () => claudeView.newChat(),
-    onForget: (id) => claudeView.forget(id)
+    onNew: (projectId) => claudeView.newChat(projectId),
+    onForget: (id) => claudeView.forget(id),
+    onOpenProject: (id) => claudeView.newChat(id),
+    onEditProject: async (id) => {
+      const project = await claudeView.editProject(id);
+      // A new project opens in the list, with a new chat in it already.
+      if (project && !id) claudeList.showProject(project.id, true);
+    }
   });
   commandList.element.after(claudeList.element);
 

@@ -421,9 +421,16 @@ function mockSqlPage(result, offset, limit) {
    real Claude Code instead. */
 const mockClaude = {
   enabled: false,
-  chats: [], // { id, title, updated, running }
+  chats: [], // { id, title, updated, running, project }
+  projects: [], // { id, name, instructions, updated }
   denied: new Map() // chat id -> true while a denial is waiting
 };
+
+function mockClaudeProjects() {
+  return mockClaude.projects
+    .map(p => ({ ...p, chats: mockClaude.chats.filter(c => c.project === p.id).length }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
 let mockClaudeSeq = 0;
 const mockClaudeAlways = new Set();
 let mockEditorSeq = 0;
@@ -1084,6 +1091,7 @@ export const bridge = {
       available: true,
       folder: 'C:\\Users\\you\\Desktop\\VaultNotes',
       chats: mockClaude.enabled ? mockClaudePublic() : [],
+      projects: mockClaude.enabled ? mockClaudeProjects() : [],
       choice: { ...mockClaudeChoice }
     };
   },
@@ -1114,16 +1122,19 @@ export const bridge = {
     return { ok: true, enabled: false };
   },
 
-  /** chat_id null starts a new chat; the reply follows as events. */
-  async claude_send(chat_id, text) {
+  /** chat_id null starts a new chat (in project_id, if given); the reply follows as events. */
+  async claude_send(chat_id, text, project_id = null) {
     const api = await waitForBridge();
-    if (api?.claude_send) return await api.claude_send(chat_id, text);
+    if (api?.claude_send) return await api.claude_send(chat_id, text, project_id);
     if (!mockClaude.enabled) return { error: 'claude_off', message: 'The Claude space is off. Turn it on first.' };
     let chat = mockClaude.chats.find(c => c.id === chat_id);
     if (chat_id && !chat) return { error: 'not_found', message: 'That chat is not in the list any more.' };
     if (chat?.running) return { error: 'busy', message: 'Claude is still replying in this chat.' };
+    if (!chat && project_id && !mockClaude.projects.some(p => p.id === project_id)) {
+      return { error: 'not_found', message: 'That project is not in the list any more.' };
+    }
     if (!chat) {
-      chat = { id: `mock${++mockClaudeSeq}`.padEnd(32, '0'), title: String(text).split('\n')[0].slice(0, 60), updated: new Date().toISOString(), running: false };
+      chat = { id: `mock${++mockClaudeSeq}`.padEnd(32, '0'), title: String(text).split('\n')[0].slice(0, 60), updated: new Date().toISOString(), running: false, project: project_id || null };
       mockClaude.chats.unshift(chat);
     }
     chat.running = true;
@@ -1225,6 +1236,32 @@ export const bridge = {
     const api = await waitForBridge();
     if (api?.claude_history) return await api.claude_history(chat_id);
     return { ok: true, events: [] };
+  },
+
+  /** project_id null creates a project; otherwise its name and instructions change. */
+  async claude_project_save(project_id, name, instructions) {
+    const api = await waitForBridge();
+    if (api?.claude_project_save) return await api.claude_project_save(project_id, name, instructions);
+    const clean = String(name || '').trim().slice(0, 60);
+    if (!clean) return { error: 'invalid_input', message: 'Give the project a name.' };
+    let project = mockClaude.projects.find(p => p.id === project_id);
+    if (project_id && !project) return { error: 'not_found', message: 'That project is not in the list any more.' };
+    if (!project) {
+      project = { id: `proj${++mockClaudeSeq}`.padEnd(32, '0') };
+      mockClaude.projects.push(project);
+    }
+    Object.assign(project, { name: clean, instructions: String(instructions || '').trim(), updated: new Date().toISOString() });
+    return { ok: true, project: { ...project }, projects: mockClaudeProjects() };
+  },
+
+  /** Its chats stay, as ordinary chats. */
+  async claude_project_delete(project_id) {
+    const api = await waitForBridge();
+    if (api?.claude_project_delete) return await api.claude_project_delete(project_id);
+    if (!mockClaude.projects.some(p => p.id === project_id)) return { error: 'not_found', message: 'That project is not in the list any more.' };
+    mockClaude.projects = mockClaude.projects.filter(p => p.id !== project_id);
+    for (const c of mockClaude.chats) if (c.project === project_id) c.project = null;
+    return { ok: true, projects: mockClaudeProjects(), chats: mockClaudePublic() };
   },
 
   async claude_forget(chat_id) {

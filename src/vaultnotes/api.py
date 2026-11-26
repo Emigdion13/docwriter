@@ -306,6 +306,8 @@ class Api:
             emit=lambda name, data: self._emit(name, data),
             on_change=self._claude_chats_changed,
         )
+        # Projects first: a chat whose project is missing is loaded as an ordinary chat.
+        self.claude.load_projects(self._claude_settings().get("projects"))
         self.claude.load(self._claude_settings().get("chats"))
         self.claude.load_choice(self._claude_settings())
         self.claude.load_always(self._claude_settings().get("always"))
@@ -2728,9 +2730,9 @@ class Api:
         self.config.save()
 
     def _claude_chats_changed(self) -> None:
-        """Save the chat list; also called from a reply's own thread, so under the call lock."""
+        """Save the chats and projects; also called from a reply's own thread, so under the call lock."""
         with self._calls:
-            self._save_claude(chats=self.claude.dump())
+            self._save_claude(chats=self.claude.dump(), projects=self.claude.dump_projects())
 
     def _require_claude(self) -> None:
         if self._claude_settings().get("enabled") is not True:
@@ -2754,6 +2756,7 @@ class Api:
             "available": self.claude.available(),
             "folder": str(self.config.notes_root),
             "chats": self.claude.chats() if enabled else [],
+            "projects": self.claude.projects() if enabled else [],
             "vertex": self._vertex_status(),
             "choice": self.claude.choice(),
             # Pop-ups still waiting, so a reloaded page shows them again.
@@ -2821,11 +2824,29 @@ class Api:
         return {"ok": True, "enabled": False}
 
     @bridge_method
-    def claude_send(self, chat_id: str | None, text: str) -> dict[str, Any]:
-        """Send a message; ``chat_id`` None starts a new chat. The reply comes as events."""
+    def claude_send(self, chat_id: str | None, text: str, project_id: str | None = None) -> dict[str, Any]:
+        """Send a message; ``chat_id`` None starts a new chat (in ``project_id``, if given).
+
+        The reply comes as events.
+        """
         self._require_claude()
         return {"ok": True, **self.claude.send(chat_id, text, **self._claude_paths(),
-                                               phi_notes=self._vertex_status()["ready"])}
+                                               phi_notes=self._vertex_status()["ready"],
+                                               project_id=project_id)}
+
+    @bridge_method
+    def claude_project_save(self, project_id: str | None, name: str, instructions: str) -> dict[str, Any]:
+        """Create a project (``project_id`` None) or change its name and instructions."""
+        self._require_claude()
+        project = self.claude.save_project(project_id, name, instructions)
+        return {"ok": True, "project": project, "projects": self.claude.projects()}
+
+    @bridge_method
+    def claude_project_delete(self, project_id: str) -> dict[str, Any]:
+        """Remove a project; its chats stay in the list as ordinary chats."""
+        self._require_claude()
+        self.claude.delete_project(project_id)
+        return {"ok": True, "projects": self.claude.projects(), "chats": self.claude.chats()}
 
     @bridge_method
     def claude_stop(self, chat_id: str) -> dict[str, bool]:

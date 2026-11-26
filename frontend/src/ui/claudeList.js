@@ -1,7 +1,9 @@
 /* =================================================================
    CLAUDE LIST  (frontend/src/ui/claudeList.js)
-   The Claude space's middle column: the chats, newest first.  Clicking
-   one opens it; the ✕ takes it off the list (Claude Code keeps its own
+   The Claude space's middle column.  At home it lists the Projects, then
+   the chats that are in no project, newest first.  Opening a project shows
+   only its chats, and a new chat there starts with the project's
+   instructions.  The ✕ takes a chat off the list (Claude Code keeps its own
    history file).  A dot shows a chat that is still being answered.
    ================================================================= */
 
@@ -18,18 +20,26 @@ function when(stamp) {
     : date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 }
 
-export function createClaudeList({ onOpen, onNew, onForget }) {
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+export function createClaudeList({ onOpen, onNew, onForget, onOpenProject, onEditProject }) {
   const section = document.createElement('section');
   section.className = 'cmdlist claudelist glass';
   section.setAttribute('aria-label', 'Claude chats');
 
   section.innerHTML = `
     <div class="nl-head">
-      <div>
-        <div class="nl-title">Chats</div>
+      <button class="btn icon small cl-back" id="cl-back" type="button" aria-label="All projects and chats" title="Back to all chats" hidden>
+        ${icon('left', 15)}
+      </button>
+      <div class="cl-head-txt">
+        <div class="nl-title" id="cl-head-title">Chats</div>
         <div class="nl-count" id="cl-count">0 chats</div>
       </div>
       <div class="nl-actions">
+        <button class="btn icon small" id="cl-edit-proj" type="button" aria-label="Edit project" title="Edit the name and instructions" hidden>
+          ${icon('edit', 15)}
+        </button>
         <button class="btn icon small" id="cl-new" type="button" aria-label="New chat" title="New chat (Ctrl+Shift+T)">
           ${icon('plus', 15)}
         </button>
@@ -39,14 +49,15 @@ export function createClaudeList({ onOpen, onNew, onForget }) {
       ${icon('search', 15)}
       <input id="cl-filter" placeholder="Filter chats" autocomplete="off" spellcheck="false" aria-label="Filter chats">
     </label>
-    <div class="cmd-scroll">
-      <div class="cmd-rows" id="cl-rows" role="list" aria-label="Chats"></div>
-    </div>
+    <div class="cmd-scroll" id="cl-scroll"></div>
     <p class="sql-driver">Claude Code keeps what was said in its own history. Here only the titles are kept.</p>
   `;
 
   const filter = section.querySelector('#cl-filter');
-  let last = { enabled: false, chats: [], activeId: null };
+  const scroll = section.querySelector('#cl-scroll');
+  let last = { enabled: false, chats: [], projects: [], activeId: null };
+  /** The project being shown, or null for the home list. */
+  let openProject = null;
 
   filter.addEventListener('input', () => render(last));
   filter.addEventListener('keydown', (e) => {
@@ -57,26 +68,54 @@ export function createClaudeList({ onOpen, onNew, onForget }) {
     }
   });
 
-  section.querySelector('#cl-new').onclick = () => onNew?.();
+  section.querySelector('#cl-new').onclick = () => onNew?.(openProject);
+  section.querySelector('#cl-back').onclick = () => showHome();
+  section.querySelector('#cl-edit-proj').onclick = () => { if (openProject) onEditProject?.(openProject); };
 
   section.addEventListener('click', (e) => {
+    if (e.target.closest('.cl-new-proj')) {
+      onEditProject?.(null);
+      return;
+    }
+    const proj = e.target.closest('.cl-proj-row');
+    if (proj) {
+      if (e.target.closest('.cl-proj-edit')) onEditProject?.(proj.dataset.id);
+      else if (e.target.closest('.cl-open')) showProject(proj.dataset.id);
+      return;
+    }
     const row = e.target.closest('.cl-row');
     if (!row) return;
     if (e.target.closest('.cl-x')) onForget?.(row.dataset.id);
     else if (e.target.closest('.cl-open')) onOpen?.(row.dataset.id);
   });
 
-  function forgetButton(title) {
+  /** Show one project's chats; `quiet` skips opening a new chat in it. */
+  function showProject(id, quiet = false) {
+    openProject = id;
+    filter.value = '';
+    render(last);
+    scroll.scrollTop = 0;
+    if (!quiet) onOpenProject?.(id);
+  }
+
+  function showHome() {
+    openProject = null;
+    filter.value = '';
+    render(last);
+    scroll.scrollTop = 0;
+  }
+
+  function smallButton(cls, label, title, iconName) {
     const button = document.createElement('button');
     button.type = 'button';
-    button.className = 'btn icon small cl-x';
-    button.setAttribute('aria-label', `Remove “${title}” from the list`);
-    button.title = 'Remove from the list';
-    button.innerHTML = icon('x', 14); // a fixed icon, never data
+    button.className = `btn icon small ${cls}`;
+    button.setAttribute('aria-label', label);
+    button.title = title;
+    button.innerHTML = icon(iconName, 14); // a fixed icon, never data
     return button;
   }
 
-  function row(chat, active) {
+  function chatRow(chat, active, projectName) {
     const el = document.createElement('div');
     el.className = 'cmd-row cl-row';
     el.classList.toggle('on', chat.id === active);
@@ -88,12 +127,51 @@ export function createClaudeList({ onOpen, onNew, onForget }) {
     open.className = 'sql-open cl-open';
     open.innerHTML = `<span class="ic">${icon('sparkle', 15)}</span><span class="txt"><span class="nm"></span><span class="sub"></span></span><span class="cl-dot"></span>`;
     // rule 12a: a title is what someone typed, so it is text, never HTML
-    open.querySelector('.nm').textContent = chat.title || 'Chat';
-    open.querySelector('.sub').textContent = chat.running ? 'Answering…' : when(chat.updated);
+    const title = chat.title || 'Chat';
+    open.querySelector('.nm').textContent = title;
+    const time = chat.running ? 'Answering…' : when(chat.updated);
+    open.querySelector('.sub').textContent = projectName ? `${projectName} · ${time}` : time;
     open.classList.toggle('is-running', !!chat.running);
-    open.title = chat.title || 'Chat';
+    open.title = title;
 
-    el.append(open, forgetButton(chat.title || 'Chat'));
+    el.append(open, smallButton('cl-x', `Remove “${title}” from the list`, 'Remove from the list', 'x'));
+    return el;
+  }
+
+  function projectRow(project, running) {
+    const el = document.createElement('div');
+    el.className = 'cmd-row cl-row cl-proj-row';
+    el.setAttribute('role', 'listitem');
+    el.dataset.id = project.id;
+
+    const open = document.createElement('button');
+    open.type = 'button';
+    open.className = 'sql-open cl-open';
+    open.innerHTML = `<span class="ic cl-proj-ic">${icon('folder', 15)}</span><span class="txt"><span class="nm"></span><span class="sub"></span></span><span class="cl-dot"></span>`;
+    open.querySelector('.nm').textContent = project.name;
+    open.querySelector('.sub').textContent = plural(project.chats || 0, 'chat');
+    open.classList.toggle('is-running', running);
+    open.title = `Open “${project.name}”`;
+
+    el.append(open, smallButton('cl-proj-edit', `Edit “${project.name}”`, 'Edit the name and instructions', 'edit'));
+    return el;
+  }
+
+  function sectionEl(title, rows, action) {
+    const el = document.createElement('div');
+    el.className = 'cmd-sec';
+    const head = document.createElement('div');
+    head.className = 'cmd-sec-h';
+    const label = document.createElement('span');
+    label.textContent = title;
+    head.appendChild(label);
+    if (action) head.appendChild(action);
+    const list = document.createElement('div');
+    list.className = 'cmd-rows';
+    list.setAttribute('role', 'list');
+    list.setAttribute('aria-label', title);
+    list.append(...rows);
+    el.append(head, list);
     return el;
   }
 
@@ -104,25 +182,68 @@ export function createClaudeList({ onOpen, onNew, onForget }) {
     return el;
   }
 
+  function newProjectButton() {
+    const button = smallButton('cl-new-proj', 'New project', 'New project', 'plus');
+    button.disabled = !last.enabled;
+    return button;
+  }
+
   function render(state) {
-    last = { chats: [], activeId: null, ...state };
+    last = { chats: [], projects: [], activeId: null, ...state };
+    const projects = last.projects || [];
+    const byId = new Map(projects.map(p => [p.id, p]));
+    if (openProject && !byId.has(openProject)) openProject = null; // it was deleted
     const q = filter.value.trim().toLowerCase();
-    const shown = last.chats.filter(c => !q || (c.title || '').toLowerCase().includes(q));
-    section.querySelector('#cl-rows').replaceChildren(
-      ...(shown.length
-        ? shown.map(c => row(c, last.activeId))
-        : [empty(q ? 'No chat matches.' : 'No chats yet. Write a message to start one.')])
-    );
-    const n = last.chats.length;
-    section.querySelector('#cl-count').textContent = `${n} chat${n === 1 ? '' : 's'}`;
+    const matches = (c) => !q || (c.title || '').toLowerCase().includes(q);
+    const project = openProject ? byId.get(openProject) : null;
+
+    section.querySelector('#cl-back').hidden = !project;
+    section.querySelector('#cl-edit-proj').hidden = !project;
+    section.querySelector('#cl-head-title').textContent = project ? project.name : 'Chats';
+    section.querySelector('#cl-new').title = project ? `New chat in “${project.name}” (Ctrl+Shift+T)` : 'New chat (Ctrl+Shift+T)';
+    filter.placeholder = project ? 'Filter chats in this project' : 'Filter chats and projects';
+
+    if (project) {
+      const chats = last.chats.filter(c => c.project === project.id);
+      const shown = chats.filter(matches);
+      scroll.replaceChildren(
+        ...(shown.length
+          ? shown.map(c => chatRow(c, last.activeId))
+          : [empty(q ? 'No chat matches.' : 'No chats in this project yet. Write a message to start one.')])
+      );
+      section.querySelector('#cl-count').textContent = plural(chats.length, 'chat');
+    } else {
+      const loose = last.chats.filter(c => !c.project || !byId.has(c.project));
+      // A filter looks through every chat, and says which project each one is in.
+      const chatsShown = q ? last.chats.filter(matches) : loose;
+      const projShown = projects.filter(p => !q || p.name.toLowerCase().includes(q));
+      const running = new Set(last.chats.filter(c => c.running && c.project).map(c => c.project));
+      const projRows = projShown.length
+        ? projShown.map(p => projectRow(p, running.has(p.id)))
+        : [empty(q ? 'No project matches.' : 'No projects yet. A project keeps instructions its chats start with.')];
+      const chatRows = chatsShown.length
+        ? chatsShown.map(c => chatRow(c, last.activeId, q ? byId.get(c.project)?.name : ''))
+        : [empty(q ? 'No chat matches.' : 'No chats yet. Write a message to start one.')];
+      scroll.replaceChildren(
+        sectionEl('Projects', projRows, newProjectButton()),
+        sectionEl('Chats', chatRows)
+      );
+      section.querySelector('#cl-count').textContent =
+        `${plural(last.chats.length, 'chat')} · ${plural(projects.length, 'project')}`;
+    }
     section.classList.toggle('is-off', !last.enabled);
     filter.disabled = !last.enabled;
     section.querySelector('#cl-new').disabled = !last.enabled;
+    section.querySelector('#cl-edit-proj').disabled = !last.enabled;
   }
 
   return {
     element: section,
     render,
+    /** The project being shown, or null. */
+    project: () => openProject,
+    showProject,
+    showHome,
     focusFilter() {
       filter.focus();
       filter.select();

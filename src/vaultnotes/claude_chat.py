@@ -53,7 +53,11 @@ from typing import Any, Callable, Iterable
 from vaultnotes import claude_permit, claude_queue
 
 #: Chats kept in settings.json, newest first.
-MAX_CHATS_KEPT = 30
+MAX_CHATS_KEPT = 60
+#: Projects: a name and instructions every chat in it starts with.
+MAX_PROJECTS = 50
+MAX_PROJECT_NAME_LENGTH = 60
+MAX_INSTRUCTIONS_LENGTH = 8_000
 #: Replies being written at once.
 MAX_RUNNING = 4
 #: The most text one message may hold (a pasted log is fine, a book is not).
@@ -176,6 +180,22 @@ def system_prompt(notes_root: Path | str, encrypted_dir: Path | str, phi_notes: 
     )
 
 
+def project_prompt(name: str, instructions: str) -> str:
+    """What a project adds to the app prompt: its name and the user's instructions.
+
+    The app's own rules come first and still win: a project cannot open the
+    Encrypted vault or allow PHI where the app prompt forbids it.
+    """
+    text = f'\n\nThis chat is in the project "{name}".'
+    if instructions.strip():
+        text += (
+            " The user's instructions for this project follow. Follow them unless they "
+            "conflict with the rules above, which always win.\n"
+            f"<project_instructions>\n{instructions.strip()}\n</project_instructions>"
+        )
+    return text
+
+
 def hook_python() -> str:
     """The Python that runs the queue hook: ``python.exe`` rather than ``pythonw.exe``."""
     exe = Path(sys.executable)
@@ -197,11 +217,7 @@ def helper_command(module: Any, flag: str) -> tuple[str, list[str]]:
     return Path(hook_python()).as_posix(), ["-I", Path(module.__file__).as_posix()]
 
 
-def queue_settings(folder: Path | str) -> str:
-    """``--settings`` JSON adding the PostToolUse hook that hands over queued messages.
-
-    The hook settings merge with the user's own (the PHI filter keeps running).
-    """
+def _queue_hooks(folder: Path | str) -> dict[str, Any]:
     command, args = helper_command(claude_queue, "--claude-queue-hook")
     hook = {
         "type": "command",
@@ -209,7 +225,24 @@ def queue_settings(folder: Path | str) -> str:
         "args": [*args, Path(folder).as_posix()],
         "timeout": 10,
     }
-    return json.dumps({"hooks": {"PostToolUse": [{"matcher": "*", "hooks": [hook]}]}})
+    return {"hooks": {"PostToolUse": [{"matcher": "*", "hooks": [hook]}]}}
+
+
+def queue_settings(folder: Path | str) -> str:
+    """``--settings`` JSON adding the PostToolUse hook that hands over queued messages.
+
+    The hook settings merge with the user's own (the PHI filter keeps running).
+    """
+    return json.dumps(_queue_hooks(folder))
+
+
+def write_settings_file(path: Path | str, settings: dict[str, Any]) -> None:
+    """Write a ``--settings`` file whole (temp file, then replace); raises OSError."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + ".tmp")
+    temp.write_text(json.dumps(settings, indent=1), encoding="utf-8")
+    os.replace(temp, path)
 
 
 def permit_config(folder: Path | str, timeout: float = PERMIT_TIMEOUT_SECONDS) -> str:
@@ -238,8 +271,21 @@ def build_args(
     queue_folder: Path | str | None = None,
     permit_folder: Path | str | None = None,
     permit_timeout: float = PERMIT_TIMEOUT_SECONDS,
+    settings_file: Path | str | None = None,
 ) -> list[str]:
-    """The whole command line. The message itself goes in on stdin, not here."""
+    """The whole command line. The message itself goes in on stdin, not here.
+
+    With ``settings_file`` the allowed rules and the queue hook are written to
+    that file and only its path goes on the command line: Windows refuses a
+    command line over 32,767 characters (WinError 206, a FileNotFoundError),
+    and a long "Always allow" list passes that.  Writing it may raise OSError.
+    The Encrypted-vault deny rules stay on the command line either way.
+    """
+    allowed = sorted(set(allowed))
+    settings: dict[str, Any] = _queue_hooks(queue_folder) if queue_folder is not None else {}
+    if settings_file is not None and allowed:
+        settings["permissions"] = {"allow": allowed}
+        allowed = []
     argv = [
         exe,
         "-p",
@@ -255,12 +301,14 @@ def build_args(
             "--mcp-config", permit_config(permit_folder, permit_timeout),
             "--permission-prompt-tool", claude_permit.PROMPT_TOOL,
         ]
-    if queue_folder is not None:
-        argv += ["--settings", queue_settings(queue_folder)]
+    if settings and settings_file is not None:
+        write_settings_file(settings_file, settings)
+        argv += ["--settings", str(settings_file)]
+    elif settings:
+        argv += ["--settings", json.dumps(settings)]
     argv += _choice_args(model, effort)
     if session_id:
         argv += ["--resume", session_id]
-    allowed = sorted(set(allowed))
     if allowed:
         argv += ["--allowedTools", *allowed]
     denied = list(denied)
@@ -620,12 +668,41 @@ def clean_title(text: str) -> str:
     return line if len(line) <= MAX_TITLE_LENGTH else line[: MAX_TITLE_LENGTH - 1].rstrip() + "…"
 
 
+def clean_project_name(text: Any) -> str:
+    line = clean_title(text) if isinstance(text, str) else ""
+    return line[:MAX_PROJECT_NAME_LENGTH]
+
+
+def clean_instructions(text: Any) -> str:
+    if not isinstance(text, str):
+        return ""
+    # Printable text, new lines and tabs; nothing that could break the prompt.
+    kept = "".join(ch for ch in text.replace("\r\n", "\n") if ch.isprintable() or ch in "\n\t")
+    return kept.strip()[:MAX_INSTRUCTIONS_LENGTH]
+
+
+class _Project:
+    def __init__(self, project_id: str, name: str, instructions: str = "", updated: str = "") -> None:
+        self.id = project_id
+        self.name = name
+        self.instructions = instructions
+        self.updated = updated or _now()
+
+    def saved(self) -> dict[str, Any]:
+        return {"id": self.id, "name": self.name, "instructions": self.instructions, "updated": self.updated}
+
+
 class _Chat:
-    def __init__(self, chat_id: str, title: str, session_id: str | None = None, updated: str = "") -> None:
+    def __init__(
+        self, chat_id: str, title: str, session_id: str | None = None, updated: str = "",
+        project: str | None = None,
+    ) -> None:
         self.id = chat_id
         self.title = title
         self.session_id = session_id
         self.updated = updated or _now()
+        #: The project this chat belongs to, or None.
+        self.project = project
         #: Rules the user allowed in this chat; memory only.
         self.allowed: set[str] = set()
         #: tool_use_id -> the denial Claude Code reported at the last turn's end.
@@ -644,7 +721,8 @@ class _Chat:
         self.refused: set[str] = set()
 
     def public(self) -> dict[str, Any]:
-        return {"id": self.id, "title": self.title, "updated": self.updated, "running": self.turn is not None}
+        return {"id": self.id, "title": self.title, "updated": self.updated, "running": self.turn is not None,
+                "project": self.project}
 
 
 class _Turn:
@@ -819,12 +897,15 @@ class ClaudeManager:
         queue_root: Path | None = None,
         permit_root: Path | None = None,
         permit_timeout: float = PERMIT_TIMEOUT_SECONDS,
+        settings_root: Path | None = None,
     ) -> None:
         self._emit = emit
         #: One folder per chat holds its queued messages (see :mod:`vaultnotes.claude_queue`).
         self.queue_root = queue_root or default_queue_root()
         #: One folder per chat holds its permission questions (see :mod:`vaultnotes.claude_permit`).
         self.permit_root = permit_root or default_permit_root()
+        #: One ``--settings`` file per chat (allowed rules, queue hook), next to the queue folders.
+        self.settings_root = settings_root or self.queue_root.parent / "claude-settings"
         self.permit_timeout = permit_timeout
         #: "Always allow" rules: passed to every turn, kept in settings.json by the Api.
         self.always: set[str] = set()
@@ -835,6 +916,7 @@ class ClaudeManager:
         self._kill = kill or _kill_tree
         self._lock = threading.Lock()
         self._chats: dict[str, _Chat] = {}
+        self._projects: dict[str, _Project] = {}
         #: Where the running chats were started, for :meth:`allow` and history.
         self.cwd: Path | None = None
         self.encrypted_dir: Path | None = None
@@ -877,18 +959,102 @@ class ClaudeManager:
                 continue
             title = item.get("title") if isinstance(item.get("title"), str) else ""
             updated = item.get("updated") if isinstance(item.get("updated"), str) else ""
-            chats[chat_id] = _Chat(chat_id, clean_title(title) or "Chat", session, updated[:40])
+            project = item.get("project")
+            project = project if isinstance(project, str) and CHAT_ID_RE.match(project) else None
+            chats[chat_id] = _Chat(chat_id, clean_title(title) or "Chat", session, updated[:40], project)
         with self._lock:
             self._chats = chats
+            self._drop_orphans()
 
     def dump(self) -> list[dict[str, Any]]:
         with self._lock:
             kept = [c for c in self._chats.values() if c.session_id]
         kept.sort(key=lambda c: c.updated, reverse=True)
         return [
-            {"id": c.id, "session": c.session_id, "title": c.title, "updated": c.updated}
+            {"id": c.id, "session": c.session_id, "title": c.title, "updated": c.updated,
+             **({"project": c.project} if c.project else {})}
             for c in kept[:MAX_CHATS_KEPT]
         ]
+
+    # -- projects ------------------------------------------------------
+    def _drop_orphans(self) -> None:
+        """A chat whose project is gone is an ordinary chat (call under the lock)."""
+        for chat in self._chats.values():
+            if chat.project and chat.project not in self._projects:
+                chat.project = None
+
+    def load_projects(self, stored: Any) -> None:
+        projects: dict[str, _Project] = {}
+        for item in stored if isinstance(stored, list) else []:
+            if not isinstance(item, dict) or len(projects) >= MAX_PROJECTS:
+                continue
+            project_id = item.get("id")
+            if not isinstance(project_id, str) or not CHAT_ID_RE.match(project_id):
+                continue
+            name = clean_project_name(item.get("name"))
+            if not name:
+                continue
+            updated = item.get("updated") if isinstance(item.get("updated"), str) else ""
+            projects[project_id] = _Project(project_id, name, clean_instructions(item.get("instructions")),
+                                            updated[:40])
+        with self._lock:
+            self._projects = projects
+            self._drop_orphans()
+
+    def dump_projects(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [p.saved() for p in sorted(self._projects.values(), key=lambda p: p.name.lower())]
+
+    def projects(self) -> list[dict[str, Any]]:
+        """What the page lists: each project, with how many chats it holds."""
+        with self._lock:
+            counts: dict[str, int] = {}
+            for chat in self._chats.values():
+                if chat.project:
+                    counts[chat.project] = counts.get(chat.project, 0) + 1
+            rows = [{**p.saved(), "chats": counts.get(p.id, 0)} for p in self._projects.values()]
+        return sorted(rows, key=lambda r: r["name"].lower())
+
+    def save_project(self, project_id: Any, name: Any, instructions: Any) -> dict[str, Any]:
+        """Create a project (``project_id`` None) or change one; the next message uses it."""
+        clean_name = clean_project_name(name)
+        if not clean_name:
+            raise ClaudeError("invalid_input", "Give the project a name.")
+        if isinstance(instructions, str) and len(instructions) > MAX_INSTRUCTIONS_LENGTH:
+            raise ClaudeError("invalid_input", f"Instructions can be up to {MAX_INSTRUCTIONS_LENGTH:,} characters.")
+        if instructions is not None and not isinstance(instructions, str):
+            raise ClaudeError("invalid_input", "The instructions must be text.")
+        with self._lock:
+            if project_id is None:
+                if len(self._projects) >= MAX_PROJECTS:
+                    raise ClaudeError("too_many", f"Up to {MAX_PROJECTS} projects can be kept.")
+                project = _Project(secrets.token_hex(16), clean_name)
+                self._projects[project.id] = project
+            else:
+                project = self._projects.get(project_id) if isinstance(project_id, str) else None
+                if project is None:
+                    raise ClaudeError("not_found", "That project is not in the list any more.")
+            project.name = clean_name
+            project.instructions = clean_instructions(instructions)
+            project.updated = _now()
+            saved = project.saved()
+        self._changed()
+        return saved
+
+    def delete_project(self, project_id: Any) -> None:
+        """Remove a project; its chats stay, as ordinary chats."""
+        with self._lock:
+            if not isinstance(project_id, str) or self._projects.pop(project_id, None) is None:
+                raise ClaudeError("not_found", "That project is not in the list any more.")
+            self._drop_orphans()
+        self._changed()
+
+    def _prompt(self, chat: _Chat | None, notes_root: Path, encrypted_dir: Path, phi_notes: bool) -> str:
+        prompt = system_prompt(notes_root, encrypted_dir, phi_notes)
+        project = self._projects.get(chat.project) if chat is not None and chat.project else None
+        if project is not None:
+            prompt += project_prompt(project.name, project.instructions)
+        return prompt
 
     def _changed(self) -> None:
         if self._on_change:
@@ -922,10 +1088,12 @@ class ClaudeManager:
         encrypted_dir: Path,
         notes_root: Path,
         phi_notes: bool = False,
+        project_id: Any = None,
     ) -> dict[str, Any]:
         """Send a message in a chat (``None`` starts a new one) and start the reply.
 
-        A slash command that needs Claude Code's own screen (:data:`TERMINAL_COMMANDS`)
+        ``project_id`` puts a new chat in that project; a chat that already
+        exists keeps the project it has.  A slash command that needs Claude Code's own screen (:data:`TERMINAL_COMMANDS`)
         opens a terminal window instead and returns ``{"terminal": command}``;
         the chat is left as it was.
         """
@@ -940,6 +1108,10 @@ class ClaudeManager:
             raise ClaudeError("no_claude", "Claude Code was not found on this PC. Install it, then try again.")
         if not cwd.is_dir():
             raise ClaudeError("no_folder", "The notes folder could not be found.")
+        if chat_id is None and project_id is not None:
+            with self._lock:
+                if not isinstance(project_id, str) or project_id not in self._projects:
+                    raise ClaudeError("not_found", "That project is not in the list any more.")
         command = terminal_command(text)
         if command is not None:
             return self._open_terminal(exe, command, cwd, encrypted_dir, notes_root, phi_notes)
@@ -948,12 +1120,14 @@ class ClaudeManager:
             chat = self._chats.get(chat_id) if chat_id is not None else None
             if chat_id is not None and chat is None:
                 raise ClaudeError("not_found", "That chat is not in the list any more.")
+            if chat is None and project_id is not None and project_id not in self._projects:
+                raise ClaudeError("not_found", "That project is not in the list any more.")
             if chat is not None and chat.turn is not None:
                 raise ClaudeError("busy", "Claude is still replying in this chat.")
             if sum(1 for c in self._chats.values() if c.turn is not None) >= MAX_RUNNING:
                 raise ClaudeError("too_many", f"Up to {MAX_RUNNING} replies can run at once. Wait for one to finish.")
             if chat is None:
-                chat = _Chat(secrets.token_hex(16), clean_title(text) or "Chat")
+                chat = _Chat(secrets.token_hex(16), clean_title(text) or "Chat", project=project_id)
                 self._chats[chat.id] = chat
             chat.denials = {}
             chat.asks, chat.seen_asks, chat.refused = {}, set(), set()
@@ -965,13 +1139,17 @@ class ClaudeManager:
                 permit_folder.mkdir(parents=True, exist_ok=True)
             except OSError:
                 permit_folder = None  # no pop-up this turn: refusals come back as cards
-            argv = build_args(
-                exe, session_id=chat.session_id, allowed=chat.allowed | self.always,
+            args = dict(
+                session_id=chat.session_id, allowed=chat.allowed | self.always,
                 denied=deny_rules(encrypted_dir),
-                prompt=system_prompt(notes_root, encrypted_dir, phi_notes),
+                prompt=self._prompt(chat, notes_root, encrypted_dir, phi_notes),
                 model=self.model, effort=self.effort, queue_folder=self._queue_folder(chat),
                 permit_folder=permit_folder, permit_timeout=self.permit_timeout,
             )
+            try:
+                argv = build_args(exe, settings_file=self._settings_file(chat), **args)
+            except OSError:
+                argv = build_args(exe, **args)  # rules back on the command line; fine while short
             started = self._start(chat, argv, str(cwd), text)
         self._changed()
         return {"chat": started.public()}
@@ -1192,6 +1370,9 @@ class ClaudeManager:
     def _queue_folder(self, chat: _Chat) -> Path:
         return self.queue_root / chat.id
 
+    def _settings_file(self, chat: _Chat) -> Path:
+        return self.settings_root / f"{chat.id}.json"
+
     def queue(self, chat_id: Any, text: Any) -> dict[str, Any]:
         """Queue a message for the reply running in a chat; returns its ``id``."""
         if not isinstance(text, str) or not text.strip():
@@ -1300,6 +1481,10 @@ class ClaudeManager:
             self._chats.pop(chat.id, None)
             chat.queued = {}
         claude_queue.clear(self._queue_folder(chat))
+        try:
+            self._settings_file(chat).unlink(missing_ok=True)
+        except OSError:
+            pass
         self._changed()
 
     def history(self, chat_id: Any, cwd: Path) -> list[dict[str, Any]]:

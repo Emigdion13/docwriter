@@ -239,10 +239,29 @@
   padding: 0 10px 12px;
 }
 
+/* The spaces scroll when there are more than fit; the footer (New vault,
+   Drive) stays put.  The negative margin and matching padding give the active
+   space's glow bar (left: -11px) room inside the scroll box, so it is not cut. */
 #spaces {
+  flex: 1 1 auto;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   gap: 4px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  margin: 0 -12px 10px;
+  padding: 2px 12px 6px;
+}
+
+#spaces > * {
+  flex-shrink: 0;
+}
+
+.sidebar .label,
+.sidebar .side-foot {
+  flex-shrink: 0;
 }
 
 .space {
@@ -1864,6 +1883,10 @@
   }
   .space.active::before {
     left: -7px;
+  }
+  #spaces {
+    margin: 0 -8px 10px;
+    padding: 2px 8px 6px;
   }
   .drive-card {
     grid-template-columns: 32px;
