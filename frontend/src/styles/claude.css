@@ -591,6 +591,21 @@ pre:hover > .cl-copy,
   border: 1px solid color-mix(in srgb, var(--danger) 30%, transparent);
 }
 
+/* "Conversation compacted": a line across the chat, the summary sits behind it. */
+.cl-note.divider {
+  align-self: stretch;
+  max-width: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.cl-note.divider::before,
+.cl-note.divider::after {
+  content: '';
+  flex: 1;
+  border-top: 1px dashed var(--border, color-mix(in srgb, var(--faint) 40%, transparent));
+}
+
 /* Back to the newest text */
 .cl-jump {
   position: absolute;

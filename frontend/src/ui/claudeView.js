@@ -820,7 +820,19 @@ export function createClaudeView({ onStateChanged, notify, onOpenFile }) {
     if (ev.stopped || ev.interrupted) addNote(thread, 'Stopped.');
     else if (ev.error) addNote(thread, ev.error, 'error');
     if (Array.isArray(ev.denials) && ev.denials.length) addCard(thread, ev.denials);
+    if (Array.isArray(ev.hook_blocked) && ev.hook_blocked.length) {
+      // A hook refused these: an "Allow" button could not change its answer, so none is shown.
+      addNote(thread, `Blocked by a hook, not by a permission: ${ev.hook_blocked.join(', ')}. Allowing it would not help.`);
+    }
     if (ev.gone) thread.id = null; // it never got going: the next message starts the chat fresh
+  }
+
+  /* Claude Code compacted the conversation: older messages now live on as a summary. */
+  function compactedNote(ev) {
+    const how = ev.trigger === 'auto' ? 'Conversation compacted automatically' : 'Conversation compacted';
+    const sizes = Number.isInteger(ev.before) && Number.isInteger(ev.after)
+      ? ` (${Math.round(ev.before / 1000)}k → ${Math.round(ev.after / 1000)}k tokens)` : '';
+    return `${how}${sizes}. Claude now works from a summary of the earlier messages.`;
   }
 
   /* One event from Python, or one replayed from history (replay: true). */
@@ -839,6 +851,12 @@ export function createClaudeView({ onStateChanged, notify, onOpenFile }) {
         addNote(thread, `Refused without asking: ${ev.tool} ${ev.summary || ''}. ${ev.message || ''}`.trim(), 'error');
         break;
       case 'done': finish(thread, ev); refreshChats(); break;
+      case 'status':
+        // Compaction can run a minute with nothing else printed: show it instead of looking frozen.
+        if (ev.status === 'compacting') setStatus(thread, 'Compacting the conversation… this can take a minute.');
+        else if (String(thread.status).startsWith('Compacting')) setStatus(thread, thread.running ? 'Thinking…' : '');
+        break;
+      case 'compacted': addNote(thread, compactedNote(ev), 'divider'); break;
       case 'turn_start':
         // Claude started a reply by itself: an agent it left working in the background finished.
         thread.running = true;

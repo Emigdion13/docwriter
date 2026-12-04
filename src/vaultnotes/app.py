@@ -13,7 +13,7 @@ from typing import Any
 import webview
 from filelock import FileLock, Timeout
 
-from vaultnotes import webview_guard
+from vaultnotes import applog, webview_guard
 from vaultnotes.api import Api, expose_bridge
 from vaultnotes.config import get_app_dir, get_config
 from vaultnotes.events import PAGE_DOWN
@@ -100,6 +100,7 @@ def _frontend_target(dev: bool) -> str:
 def main(dev: bool = False) -> None:
     """Open the VaultNotes window and block until it is closed."""
     app_dir = get_app_dir()
+    applog.install(app_dir)  # app.log / crash.log: so a crash or a hang leaves evidence
     lock_file = app_dir / "app.lock"
     lock = FileLock(lock_file, timeout=0.1)
 
@@ -131,6 +132,7 @@ def main(dev: bool = False) -> None:
         try:
             webview.start(debug=dev, private_mode=True)
         except Exception as e:
+            applog.log.error("The window could not start: %s", type(e).__name__)
             sys.stderr.write(
                 f"VaultNotes: could not start GUI window: {e}\n"
                 "On Windows, Microsoft Edge WebView2 is used automatically.\n"
@@ -138,6 +140,7 @@ def main(dev: bool = False) -> None:
             )
         finally:
             api.close()
+            applog.log.info("VaultNotes closed")
     finally:
         try:
             lock.release()

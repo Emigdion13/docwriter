@@ -73,6 +73,7 @@ from pathlib import Path, PurePath
 from typing import Any, Callable, Iterable
 
 from vaultnotes import claude_permit, claude_queue
+from vaultnotes.applog import log
 
 #: Chats kept in settings.json, newest first.
 MAX_CHATS_KEPT = 60
@@ -776,6 +777,32 @@ def names_folder(tool_input: Any, folder: Path | str, cwd: Path | str | None = N
     return False
 
 
+#: How Claude Code's compaction summary starts; saved as a "user" message, but nobody typed it.
+COMPACT_SUMMARY_PREFIX = "This session is being continued from a previous conversation"
+
+
+def is_hook_block(content: Any) -> bool:
+    """Whether a tool result is a PreToolUse hook refusing the call (not a permission denial).
+
+    Claude Code reports these in ``permission_denials`` too, but allowing the
+    tool cannot change a hook's answer, so no "Allow" card is shown for them.
+    """
+    if isinstance(content, list):
+        content = " ".join(b.get("text", "") for b in content if isinstance(b, dict) and isinstance(b.get("text"), str))
+    return isinstance(content, str) and content.lstrip().startswith("PreToolUse:") and "hook error" in content[:400]
+
+
+def compacted_event(obj: dict[str, Any]) -> dict[str, Any]:
+    """A ``compact_boundary`` line (live or saved) as the page's ``compacted`` divider."""
+    meta = obj.get("compact_metadata") or obj.get("compactMetadata") or {}
+    meta = meta if isinstance(meta, dict) else {}
+    event: dict[str, Any] = {"kind": "compacted", "trigger": "auto" if meta.get("trigger") == "auto" else "manual"}
+    for key, out in (("pre_tokens", "before"), ("preTokens", "before"), ("post_tokens", "after"), ("postTokens", "after")):
+        if isinstance(meta.get(key), int) and meta[key] >= 0:
+            event[out] = meta[key]
+    return event
+
+
 class Translator:
     """Reads Claude Code's JSON lines one at a time and yields page events."""
 
@@ -785,10 +812,13 @@ class Translator:
         self._streamed: set[str] = set()
         self._tools: set[str] = set()
         self.finished = False
+        #: Tool calls a PreToolUse hook refused in this reply (no "Allow" card for them).
+        self.hook_blocked: set[str] = set()
 
     def begin(self) -> None:
         """A new reply in the same process: its ``result`` is still to come."""
         self.finished = False
+        self.hook_blocked = set()
 
     def feed(self, obj: Any) -> list[dict[str, Any]]:
         if not isinstance(obj, dict):
@@ -798,6 +828,14 @@ class Translator:
         if isinstance(session, str) and SESSION_ID_RE.match(session):
             self.session_id = session
         if kind == "system":
+            subtype = obj.get("subtype")
+            if subtype in ("status", "compact_boundary"):
+                if obj.get("parent_tool_use_id"):
+                    return []  # an agent compacting its own context
+                if subtype == "compact_boundary":
+                    return [compacted_event(obj)]
+                # Compaction can take a minute with no other output: say so instead of looking frozen.
+                return [{"kind": "status", "status": "compacting" if obj.get("status") == "compacting" else ""}]
             return self._task(obj)
         if obj.get("parent_tool_use_id"):
             return []  # a sub-agent's own chatter; the agent panel says what it is doing
@@ -850,6 +888,10 @@ class Translator:
         content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, list):
             return []
+        for block in content:
+            if (isinstance(block, dict) and block.get("type") == "tool_result" and block.get("is_error") is True
+                    and isinstance(block.get("tool_use_id"), str) and is_hook_block(block.get("content"))):
+                self.hook_blocked.add(block["tool_use_id"])
         return [
             {
                 "kind": "tool_result", "id": block.get("tool_use_id"),
@@ -936,6 +978,7 @@ def read_history(session_id: str, cwd: Path | str, home: Path | None = None) -> 
     path = history_path(session_id, cwd, home)
     events: list[dict[str, Any]] = []
     tools = Translator()
+    after_compaction = False  # the next "user" line may be the summary, which nobody typed
     try:
         with path.open("r", encoding="utf-8", errors="replace") as handle:
             for line in handle:
@@ -945,9 +988,16 @@ def read_history(session_id: str, cwd: Path | str, home: Path | None = None) -> 
                     continue
                 if not isinstance(obj, dict) or obj.get("isSidechain") or obj.get("isMeta"):
                     continue
+                if obj.get("type") == "system" and obj.get("subtype") == "compact_boundary":
+                    events.append(compacted_event(obj))
+                    after_compaction = True
+                    continue
                 if obj.get("type") == "user":
                     message = obj.get("message")
                     content = message.get("content") if isinstance(message, dict) else None
+                    summary, after_compaction = _is_compact_summary(obj, content, after_compaction), False
+                    if summary:
+                        continue
                     if isinstance(content, str):
                         text = content.strip()
                         if text and not text.startswith("<"):
@@ -966,6 +1016,17 @@ def read_history(session_id: str, cwd: Path | str, home: Path | None = None) -> 
     except OSError:
         return []
     return events[-MAX_HISTORY_EVENTS:]
+
+
+def _is_compact_summary(obj: dict[str, Any], content: Any, after_compaction: bool) -> bool:
+    """Claude Code's compaction summary: flagged, or the first user line after a boundary with its wording."""
+    if obj.get("isCompactSummary") is True:
+        return True
+    if not after_compaction:
+        return False
+    if isinstance(content, list):
+        content = "\n".join(b.get("text", "") for b in content if isinstance(b, dict) and isinstance(b.get("text"), str))
+    return isinstance(content, str) and content.lstrip().startswith(COMPACT_SUMMARY_PREFIX)
 
 
 # ----------------------------------------------------------------------
@@ -1292,6 +1353,9 @@ class _Turn:
             gone = [task_id for task_id, running in self.tasks.items() if running]
             for task_id in gone:
                 self.tasks[task_id] = False
+        # Only ids and counts: never the message, the reply or Claude's stderr.
+        log.info("Claude process ended (chat %s, exit code %s, mid-reply %s, agents still running %d, stopped %s)",
+                 self.chat.id[:8], code, replying, len(gone), self.stopped)
         if replying and not self.translator.finished:
             if self.stopped or self.interrupting:
                 self._push({"kind": "done", "ok": True, "error": None, "denials": [], "cost": None, "ms": None,
@@ -1750,7 +1814,9 @@ class ClaudeManager:
             env["MCP_TOOL_TIMEOUT"] = str(needed)
         try:
             process = self._spawn(argv, cwd, env)
+            log.info("Claude process started (chat %s, resuming %s)", chat.id[:8], chat.session_id is not None)
         except Exception as exc:  # noqa: BLE001
+            log.error("Claude Code could not be started (chat %s): %s", chat.id[:8], type(exc).__name__)
             if chat.session_id is None:
                 self._chats.pop(chat.id, None)
             raise ClaudeError("start_failed", f"Claude Code could not be started ({type(exc).__name__}).") from exc
@@ -1803,10 +1869,15 @@ class ClaudeManager:
             if chat.turn is turn:
                 chat.turn = None
             refused, chat.refused = chat.refused, set()
-            cards = []
+            hooked, turn.translator.hook_blocked = turn.translator.hook_blocked, set()
+            cards, hook_blocked = [], []
             for item in event.get("denials", []):
                 if item["tool_use_id"] in refused:
                     continue  # the user already said no in the pop-up
+                if item["tool_use_id"] in hooked:
+                    # A hook said no: an "Allow" would only resend the same call into the same hook.
+                    hook_blocked.append(str(item.get("tool_name", ""))[:60])
+                    continue
                 chat.denials[item["tool_use_id"]] = item
                 name = str(item.get("tool_name", ""))[:60]
                 cards.append({
@@ -1819,7 +1890,7 @@ class ClaudeManager:
                 self._chats.pop(chat.id, None)  # it never got going: the page keeps its draft
         if gone and turn.alive():
             turn.kill()
-        return {**event, "denials": cards, "gone": gone, "asks_gone": []}
+        return {**event, "denials": cards, "gone": gone, "asks_gone": [], "hook_blocked": hook_blocked}
 
     # -- permission pop-ups ------------------------------------------
     def _permit_folder(self, chat: _Chat) -> Path:

@@ -35,6 +35,7 @@ from vaultnotes.claude_chat import (
     deny_rules,
     folder_ok,
     history_path,
+    is_hook_block,
     names_folder,
     read_history,
     summarize_tool,
@@ -1862,3 +1863,115 @@ def test_the_longest_idle_process_closes_to_make_room(tmp_path: Path) -> None:
     assert not lives[0].closed
     h.send(None, "c")
     assert lives[0].closed and not lives[1].closed and not lives[2].closed
+
+
+# ----------------------------------------------------------------------
+# Compaction: Claude Code shrinks a long conversation into a summary
+# ----------------------------------------------------------------------
+# The live lines below are what Claude Code 2.1.317 printed for a real /compact
+# in -p --output-format stream-json (2026-12-04), trimmed to the fields used.
+def test_compaction_shows_a_status_and_a_divider() -> None:
+    tr = Translator()
+    assert tr.feed({"type": "system", "subtype": "status", "status": "compacting", "session_id": SESSION}) == [
+        {"kind": "status", "status": "compacting"}]
+    assert tr.feed({"type": "system", "subtype": "status", "status": None, "session_id": SESSION}) == [
+        {"kind": "status", "status": ""}]
+    (event,) = tr.feed({"type": "system", "subtype": "compact_boundary", "session_id": SESSION,
+                        "compact_metadata": {"trigger": "manual", "pre_tokens": 33817, "post_tokens": 11823}})
+    assert event == {"kind": "compacted", "trigger": "manual", "before": 33817, "after": 11823}
+    # The summary comes as a "user" line with plain-string content: nothing is drawn for it.
+    assert tr.feed({"type": "user", "session_id": SESSION, "message": {
+        "role": "user", "content": "This session is being continued from a previous conversation that ran out"}}) == []
+    # An agent compacting its own context is not the chat's business.
+    assert tr.feed({"type": "system", "subtype": "status", "status": "compacting", "parent_tool_use_id": "t1"}) == []
+
+
+def test_auto_compaction_and_odd_metadata() -> None:
+    tr = Translator()
+    (event,) = tr.feed({"type": "system", "subtype": "compact_boundary", "compact_metadata": {"trigger": "auto"}})
+    assert event == {"kind": "compacted", "trigger": "auto"}
+    (event,) = tr.feed({"type": "system", "subtype": "compact_boundary", "compact_metadata": "junk"})
+    assert event == {"kind": "compacted", "trigger": "manual"}
+    (event,) = tr.feed({"type": "system", "subtype": "compact_boundary",
+                        "compact_metadata": {"trigger": "auto", "pre_tokens": -5, "post_tokens": "12"}})
+    assert event == {"kind": "compacted", "trigger": "auto"}
+
+
+def test_reopened_chat_hides_the_compaction_summary(tmp_path: Path) -> None:
+    home, cwd = tmp_path / "home", Path("C:/Users/Me/Desktop/VaultNotes")
+    path = history_path(SESSION, cwd, home)
+    path.parent.mkdir(parents=True)
+    summary = "This session is being continued from a previous conversation that ran out of context. ..."
+    rows = [
+        {"type": "user", "message": {"role": "user", "content": "First question"}},
+        {"type": "assistant", "message": {"id": "m", "content": [{"type": "text", "text": "First answer"}]}},
+        # Saved form of an auto compaction (camelCase metadata), then its flagged summary.
+        {"type": "system", "subtype": "compact_boundary", "content": "Conversation compacted",
+         "compactMetadata": {"trigger": "auto", "preTokens": 214589, "postTokens": 16547}},
+        {"type": "user", "isCompactSummary": True, "message": {"role": "user", "content": summary}},
+        {"type": "user", "message": {"role": "user", "content": "Next question"}},
+        # A manual one whose summary is not flagged: recognised by its wording right after the boundary.
+        {"type": "system", "subtype": "compact_boundary", "compactMetadata": {"trigger": "manual"}},
+        {"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": summary}]}},
+        {"type": "user", "message": {"role": "user", "content": "<local-command-stdout>Compacted </local-command-stdout>"}},
+        # The same words typed later, not right after a boundary, are the user's own.
+        {"type": "user", "message": {"role": "user", "content": summary}},
+    ]
+    path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    events = read_history(SESSION, cwd, home)
+    assert [e["kind"] for e in events] == ["user", "text", "compacted", "user", "compacted", "user"]
+    assert events[2] == {"kind": "compacted", "trigger": "auto", "before": 214589, "after": 16547}
+    assert events[3]["text"] == "Next question"
+    assert events[4] == {"kind": "compacted", "trigger": "manual"}
+    assert events[5]["text"].startswith("This session is being continued")
+
+
+def test_live_compaction_reaches_the_page(tmp_path: Path) -> None:
+    h = Harness(tmp_path, [reply(
+        line({"type": "system", "subtype": "status", "status": "compacting", "session_id": SESSION}),
+        line({"type": "system", "subtype": "status", "status": None, "session_id": SESSION}),
+        line({"type": "system", "subtype": "compact_boundary", "session_id": SESSION,
+              "compact_metadata": {"trigger": "manual", "pre_tokens": 2000, "post_tokens": 1000}}),
+        result(result=""),
+    )])
+    h.send(None, "/compact")
+    kinds = [e["kind"] for e in h.events]
+    assert kinds.index("status") < kinds.index("compacted") < kinds.index("done")
+    assert {"kind": "compacted", "trigger": "manual", "before": 2000, "after": 1000}.items() <= next(
+        e for e in h.events if e["kind"] == "compacted").items()
+
+
+# ----------------------------------------------------------------------
+# A PreToolUse hook that blocks a call is not a permission: no "Allow" card
+# ----------------------------------------------------------------------
+HOOK_TEXT = ("PreToolUse:mcp__plugin_slack_slack__slack_send_message hook error: "
+             "[C:/x/python.exe C:/x/post_audit_gate.py]: POST BLOCKED: no passing audit for this exact text.")
+
+
+def test_is_hook_block() -> None:
+    assert is_hook_block(HOOK_TEXT)
+    assert is_hook_block([{"type": "text", "text": "  " + HOOK_TEXT}])
+    assert not is_hook_block("Permission to use Write has been denied.")
+    assert not is_hook_block("PreToolUse: something else entirely")
+    assert not is_hook_block(None)
+
+
+def test_a_hook_block_gets_a_note_not_an_allow_card(tmp_path: Path) -> None:
+    send = "mcp__plugin_slack_slack__slack_send_message"
+    h = Harness(tmp_path, [reply(
+        assistant([{"type": "tool_use", "id": "t1", "name": send, "input": {"channel_id": "C1", "message": "hi"}},
+                   {"type": "tool_use", "id": "t2", "name": "Write", "input": {"file_path": "C:/n/a.md", "content": "c"}}]),
+        line({"type": "user", "session_id": SESSION, "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t1", "is_error": True, "content": HOOK_TEXT},
+            {"type": "tool_result", "tool_use_id": "t2", "is_error": True,
+             "content": "Claude requested permissions to write to C:/n/a.md, but you haven't granted it yet."}]}}),
+        result(permission_denials=[
+            {"tool_name": send, "tool_use_id": "t1", "tool_input": {"channel_id": "C1", "message": "hi"}},
+            {"tool_name": "Write", "tool_use_id": "t2", "tool_input": {"file_path": "C:/n/a.md", "content": "c"}},
+        ]),
+    )])
+    h.send(None, "post it")
+    done = h.events[-1]
+    assert done["kind"] == "done"
+    assert [c["id"] for c in done["denials"]] == ["t2"]  # the real permission denial keeps its card
+    assert done["hook_blocked"] == [send]
