@@ -199,12 +199,17 @@ def system_prompt(notes_root: Path | str, encrypted_dir: Path | str, phi_notes: 
     """Added to Claude Code's own prompt, on top of the user's CLAUDE.md.
 
     ``phi_notes`` is the "Vertex ready" check (Vertex session and an encrypted
-    AI-Notes); only then may PHI go in a note, and only in AI-Notes.
+    AI-Notes). Only then may Claude read PHI and put it where the company has a
+    BAA (InfoSec, Nov 2026): AI-Notes, Jira, and Slack DMs/private channels.
     """
     phi_rule = (
-        "This session is on Vertex and AI-Notes is encrypted, so PHI may go in AI-Notes notes. "
-        "Nowhere else: not in Jira, Slack, commits, memory files or any other space. "
-        if phi_notes else "Never put PHI in a note. "
+        "This session is on Vertex (covered by the company BAA) and AI-Notes is encrypted. "
+        "You may read PHI (row-level logs, DB rows, patient/MRN/FHIR ids) whenever the job needs it, "
+        "and PHI may go in AI-Notes notes. Jira tickets may hold the PHI a ticket needs (Atlassian BAA). "
+        "Slack may hold PHI only in DMs and private channels, never in public channels. "
+        "Share only what the reader needs. Never put PHI in commits, code, PR descriptions, "
+        "memory files or any other place. "
+        if phi_notes else "Never put PHI in a note. Don't send PHI to Jira or Slack either. "
     )
     return (
         "You are running in the Claude space inside the VaultNotes app, which shows your replies "

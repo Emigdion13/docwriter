@@ -917,13 +917,17 @@ def test_the_chat_prompt_allows_phi_notes_only_when_vertex_ready(tmp_path: Path,
     set_vertex_env(monkeypatch, {})
     api.claude_send(None, "Outside Vertex")
     h.wait()
-    assert "Never put PHI in a note." in prompt_of(h.spawned[0][0])
+    outside = prompt_of(h.spawned[0][0])
+    assert "Never put PHI in a note." in outside and "Don't send PHI to Jira or Slack" in outside
 
     set_vertex_env(monkeypatch, VERTEX_ENV)
     api.claude_send(None, "On Vertex")
     assert eventually(lambda: len(h.spawned) == 2)
     prompt = prompt_of(h.spawned[1][0])
     assert "PHI may go in AI-Notes notes" in prompt and "Never put PHI in a note." not in prompt
+    # BAA-covered places (InfoSec, Nov 2026): Jira, Slack DMs/private channels; never commits or code.
+    assert "Jira tickets may hold the PHI" in prompt and "only in DMs and private channels" in prompt
+    assert "Never put PHI in commits, code" in prompt and "not in Jira" not in prompt
 
 
 # ----------------------------------------------------------------------
