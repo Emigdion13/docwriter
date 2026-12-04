@@ -1,11 +1,31 @@
 """The Claude space: a chat with Claude Code, drawn by the page.
 
-Each message starts one ``claude -p`` process in the notes folder (the same
-Claude Code, login and ``~/.claude/CLAUDE.md`` as in a terminal) and the next
-message resumes the same session.  Claude Code prints one JSON object per line
-(``--output-format stream-json``); this module turns those into the few events
-the page draws (``text``, ``tool``, ``tool_result``, ``done``) and sends them
-as ``claude_event``, batched so a fast reply does not flood the window.
+Each chat runs one ``claude -p`` process in the notes folder (the same Claude
+Code, login and ``~/.claude/CLAUDE.md`` as in a terminal).  The process stays
+open between messages (``--input-format stream-json``: each message is one JSON
+line on its stdin), so agents Claude started in the background keep working
+after its reply ends, and when one finishes Claude Code starts a reply of its
+own, which the page is told about with ``turn_start``.  The process closes once
+it has been idle, with no agent running, for :data:`LIVE_IDLE_SECONDS`; the next
+message then starts a new one that resumes the same session.  Claude Code prints
+one JSON object per line (``--output-format stream-json``); this module turns
+those into the few events the page draws (``text``, ``tool``, ``tool_result``,
+``agent``, ``done``) and sends them as ``claude_event``, batched so a fast reply
+does not flood the window.
+
+Agents: a sub-agent's own messages are not drawn, but Claude Code reports each
+agent it starts (``task_started`` / ``task_progress`` / ``task_notification``),
+and those become ``agent`` events the page shows in a small panel: what each
+agent is, what it is doing now, how many tools it has used, and whether it
+finished.  The panel follows the agents, not the reply: a background agent can
+still be working after the reply that started it has ended.
+
+Stop interrupts the reply with Claude Code's own interrupt, which keeps the
+process (and the session) open; Claude Code also stops the agents running in
+it, and says so with ``task_*`` lines (tested with Claude Code 2.1.317: there
+is no way to stop only the reply).  Only when Claude Code does not stop within
+:data:`STOP_GRACE_SECONDS` is the process ended.  When the process ends while
+agents are still running, the page gets ``agents_gone``.
 
 The page never names a program, an argument, a session id or a permission
 rule.  Python finds ``claude`` itself, builds every argument, keeps the session
@@ -72,7 +92,23 @@ MAX_SUMMARY_LENGTH = 300
 MAX_PREVIEW_LENGTH = 800
 #: Most events one reopened chat shows, newest kept.
 MAX_HISTORY_EVENTS = 400
+#: A chat's process stays open this long after its last output when nothing is
+#: running (no reply, no agent), then closes; the next message starts a new one.
+LIVE_IDLE_SECONDS = 15 * 60
+#: Most chat processes kept open at once: the one idle the longest closes first.
+MAX_LIVE = 6
+#: How long Stop waits for Claude Code to end the reply before ending the process.
+STOP_GRACE_SECONDS = 8
+#: How long a process may take to exit after its stdin closes before it is ended.
+CLOSE_GRACE_SECONDS = 15
+#: Task statuses after which an agent (or background command) is no longer running.
+TASK_ENDED = frozenset({"completed", "failed", "killed", "stopped", "cancelled", "canceled", "error"})
 
+#: Agents Claude Code starts: the system events that say what each one is doing.
+TASK_SUBTYPES = frozenset({"task_started", "task_progress", "task_updated", "task_notification"})
+TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
+MAX_AGENT_TITLE_LENGTH = 120
+MAX_AGENT_LINE_LENGTH = 200
 CHAT_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 SESSION_ID_RE = re.compile(r"^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
 #: Long enough for MCP tools (``mcp__<server>__<tool>``); a server name may have hyphens.
@@ -275,7 +311,7 @@ def build_args(
     permit_timeout: float = PERMIT_TIMEOUT_SECONDS,
     settings_file: Path | str | None = None,
 ) -> list[str]:
-    """The whole command line. The message itself goes in on stdin, not here.
+    """The whole command line. Messages go in on stdin (:func:`user_line`), never here.
 
     With ``settings_file`` the allowed rules and the queue hook are written to
     that file and only its path goes on the command line: Windows refuses a
@@ -291,6 +327,7 @@ def build_args(
     argv = [
         exe,
         "-p",
+        "--input-format", "stream-json",
         "--output-format", "stream-json",
         "--verbose",
         "--include-partial-messages",
@@ -317,6 +354,18 @@ def build_args(
     if denied:
         argv += ["--disallowedTools", *denied]
     return argv
+
+
+def user_line(text: str) -> bytes:
+    """One message for a running process's stdin (``--input-format stream-json``)."""
+    message = {"type": "user", "message": {"role": "user", "content": text}}
+    return (json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def interrupt_line(request_id: str) -> bytes:
+    """Claude Code's own interrupt: it ends the reply and leaves background agents running."""
+    request = {"type": "control_request", "request_id": request_id, "request": {"subtype": "interrupt"}}
+    return (json.dumps(request) + "\n").encode("utf-8")
 
 
 def clean_choice(model: Any, effort: Any) -> tuple[str, str]:
@@ -376,6 +425,20 @@ def build_terminal_args(
 def _one_line(value: Any, limit: int = MAX_SUMMARY_LENGTH) -> str:
     text = " ".join(str(value).split())
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def task_state(status: Any) -> str | None:
+    """``running``, ``done``, ``failed`` or ``stopped`` for a Claude Code task status; None when unknown."""
+    if not isinstance(status, str) or not status:
+        return None
+    status = status.lower()
+    if status in ("pending", "running", "started", "in_progress"):
+        return "running"
+    if status in ("completed", "complete", "done", "success"):
+        return "done"
+    if "fail" in status or "error" in status:
+        return "failed"
+    return "stopped"  # killed, stopped, cancelled...
 
 
 def summarize_tool(name: str, tool_input: Any) -> str:
@@ -723,6 +786,10 @@ class Translator:
         self._tools: set[str] = set()
         self.finished = False
 
+    def begin(self) -> None:
+        """A new reply in the same process: its ``result`` is still to come."""
+        self.finished = False
+
     def feed(self, obj: Any) -> list[dict[str, Any]]:
         if not isinstance(obj, dict):
             return []
@@ -730,8 +797,10 @@ class Translator:
         session = obj.get("session_id")
         if isinstance(session, str) and SESSION_ID_RE.match(session):
             self.session_id = session
+        if kind == "system":
+            return self._task(obj)
         if obj.get("parent_tool_use_id"):
-            return []  # a sub-agent's own chatter; its tool call row is enough
+            return []  # a sub-agent's own chatter; the agent panel says what it is doing
         if kind == "stream_event":
             return self._stream(obj.get("event"))
         if kind == "assistant":
@@ -790,6 +859,48 @@ class Translator:
             if isinstance(block, dict) and block.get("type") == "tool_result"
             and isinstance(block.get("tool_use_id"), str)
         ]
+
+    def _task(self, obj: dict[str, Any]) -> list[dict[str, Any]]:
+        """An agent (or background command) Claude Code started, as one ``agent`` event.
+
+        Claude Code reports each one as ``task_started``, then ``task_progress``
+        (what it is doing now, in a few words), then ``task_updated`` /
+        ``task_notification`` when it ends.  Only short, cleaned fields go on.
+        """
+        subtype = obj.get("subtype")
+        task_id = obj.get("task_id")
+        if subtype not in TASK_SUBTYPES or not isinstance(task_id, str) or not TASK_ID_RE.match(task_id):
+            return []
+        event: dict[str, Any] = {"kind": "agent", "id": task_id}
+        if subtype == "task_started":
+            kind = obj.get("subagent_type") if isinstance(obj.get("subagent_type"), str) else ""
+            if not kind:
+                task_type = str(obj.get("task_type") or "")
+                kind = "command" if "bash" in task_type or "shell" in task_type else task_type
+            event.update({
+                "state": "running",
+                "title": _one_line(obj.get("description") or "Agent", MAX_AGENT_TITLE_LENGTH),
+                "type": _one_line(kind, 60),
+                "background": obj.get("is_backgrounded") is True,
+            })
+        elif subtype == "task_progress":
+            event["state"] = "running"
+            if isinstance(obj.get("description"), str) and obj["description"].strip():
+                event["now"] = _one_line(obj["description"], MAX_AGENT_LINE_LENGTH)
+        else:
+            patch = obj.get("patch") if isinstance(obj.get("patch"), dict) else {}
+            state = task_state(obj.get("status") if subtype == "task_notification" else patch.get("status"))
+            if state is None:
+                return []
+            event["state"] = state
+            if subtype == "task_notification" and isinstance(obj.get("summary"), str) and obj["summary"].strip():
+                event["now"] = _one_line(obj["summary"], MAX_AGENT_LINE_LENGTH)
+        usage = obj.get("usage") if isinstance(obj.get("usage"), dict) else {}
+        if isinstance(usage.get("tool_uses"), int) and usage["tool_uses"] >= 0:
+            event["tools"] = usage["tool_uses"]
+        if isinstance(usage.get("duration_ms"), int) and usage["duration_ms"] >= 0:
+            event["ms"] = usage["duration_ms"]
+        return [event]
 
     def _result(self, obj: dict[str, Any]) -> dict[str, Any]:
         self.finished = True
@@ -909,6 +1020,9 @@ class _Chat:
         self.allowed: set[str] = set()
         #: tool_use_id -> the denial Claude Code reported at the last turn's end.
         self.denials: dict[str, dict[str, Any]] = {}
+        #: The chat's open Claude Code process (it may be idle), or None.
+        self.live: "_Turn | None" = None
+        #: The same process while a reply is being written in it, else None.
         self.turn: "_Turn | None" = None
         #: queue id -> text: queued for the running reply and not yet seen by Claude.
         self.queued: dict[str, str] = {}
@@ -923,25 +1037,49 @@ class _Chat:
         self.refused: set[str] = set()
 
     def public(self) -> dict[str, Any]:
+        live = self.live
         return {"id": self.id, "title": self.title, "updated": self.updated, "running": self.turn is not None,
-                "project": self.project}
+                "project": self.project, "agents": live.running_tasks() if live is not None else 0}
 
 
 class _Turn:
-    """One ``claude -p`` process: a reader for its output, a sender for the page."""
+    """A chat's ``claude -p`` process, open across replies.
+
+    A reader for its output, a sender for the page, and a watcher for
+    permission questions, all for as long as the process runs.  ``active``
+    says a reply is being written: from a message going in (or Claude Code
+    starting a reply of its own, after an agent finished) to its ``result``.
+    ``tasks`` follows the agents and background commands Claude Code reports,
+    so the process is only closed when nothing is running in it.
+    """
 
     def __init__(
-        self, manager: "ClaudeManager", chat: _Chat, process: Any, kill: Callable[[Any], None]
+        self, manager: "ClaudeManager", chat: _Chat, process: Any, kill: Callable[[Any], None],
+        signature: tuple[Any, ...] = (), *, active: bool = False, permit: bool = True,
     ) -> None:
         self.manager = manager
         self.chat = chat
         self.process = process
         self._kill = kill
+        #: What it was started with (model, effort, prompt...): different values need a new process.
+        self.signature = signature
+        #: Whether it has the permission pop-up tool (a rule added later still reaches it).
+        self.permit = permit
+        #: Ended on purpose: a reply it was writing counts as stopped, not failed.
         self.stopped = False
+        #: Stop was pressed during the current reply: its end is an interrupt, not an error.
+        self.interrupting = False
+        self.closing = False
+        self.active = active
+        #: task id -> still running, from Claude Code's task_* lines.
+        self.tasks: dict[str, bool] = {}
+        self.last_output = time.monotonic()
         self.translator = Translator()
         self._pending: list[dict[str, Any]] = []
+        self._eof = False
         self._ended = False
         self._wake = threading.Condition()
+        self._stdin_lock = threading.Lock()
         self._stderr: list[bytes] = []
         self._stderr_reader = threading.Thread(target=self._read_stderr, name="VaultNotes-claude-err", daemon=True)
         self._stderr_reader.start()
@@ -949,8 +1087,112 @@ class _Turn:
         threading.Thread(target=self._send_loop, name="VaultNotes-claude-send", daemon=True).start()
         threading.Thread(target=self._watch_asks, name="VaultNotes-claude-permit", daemon=True).start()
 
+    # -- state ---------------------------------------------------------
+    def alive(self) -> bool:
+        """Whether a message written now would reach Claude Code."""
+        if self._eof or self.closing or self.stopped:
+            return False
+        poll = getattr(self.process, "poll", None)
+        try:
+            return poll is None or poll() is None
+        except Exception:  # noqa: BLE001
+            return False
+
+    def running_tasks(self) -> int:
+        with self._wake:
+            return sum(1 for running in self.tasks.values() if running)
+
+    def idle_for(self) -> float | None:
+        """Seconds since its last output while nothing runs in it; None while something does."""
+        with self._wake:
+            if self.active or any(self.tasks.values()):
+                return None
+            return time.monotonic() - self.last_output
+
+    def begin(self) -> None:
+        """A message is about to go in: a reply starts now."""
+        with self._wake:
+            self.active = True
+            self.interrupting = False
+            self.translator.begin()
+
+    def abandon(self) -> None:
+        """The message could not go in after all: no reply is coming."""
+        with self._wake:
+            self.active = False
+
+    def write(self, data: bytes) -> bool:
+        """Write one line to the process; False when it cannot take it any more."""
+        try:
+            with self._stdin_lock:
+                self.process.stdin.write(data)
+                flush = getattr(self.process.stdin, "flush", None)
+                if flush is not None:
+                    flush()
+            return True
+        except Exception:  # noqa: BLE001 - a closed pipe: the reader reports why
+            return False
+
+    # -- ending --------------------------------------------------------
+    def interrupt(self, grace: float = STOP_GRACE_SECONDS) -> None:
+        """Stop the reply being written; the process stays open for the next message.
+
+        Claude Code ends the reply itself, and stops the agents running in the
+        process too (it reports them as ``killed``).  When it has not ended the
+        reply within ``grace`` seconds, or the interrupt cannot be written, the
+        process is ended.
+        """
+        with self._wake:
+            if not self.active:
+                return
+            self.interrupting = True
+        if not self.write(interrupt_line("stop-" + secrets.token_hex(6))):
+            self.kill()
+            return
+
+        def fallback() -> None:
+            deadline = time.monotonic() + grace
+            while time.monotonic() < deadline:
+                with self._wake:
+                    if self._eof or not (self.active and self.interrupting):
+                        return
+                time.sleep(0.05)
+            self.kill()
+
+        threading.Thread(target=fallback, name="VaultNotes-claude-stop", daemon=True).start()
+
+    def kill(self) -> None:
+        """End the process and everything it started, agents included."""
+        self.stopped = True
+        try:
+            self._kill(self.process)
+        except Exception:  # noqa: BLE001 - it may have exited already
+            pass
+
+    def close(self, grace: float = CLOSE_GRACE_SECONDS) -> None:
+        """Let an idle process end by itself (its stdin closes); end it if it lingers."""
+        if self.closing:
+            return
+        self.closing = True
+        try:
+            with self._stdin_lock:
+                self.process.stdin.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+        def fallback() -> None:
+            deadline = time.monotonic() + grace
+            while time.monotonic() < deadline:
+                if self._eof:
+                    return
+                time.sleep(0.1)
+            self.kill()
+
+        threading.Thread(target=fallback, name="VaultNotes-claude-close", daemon=True).start()
+
+    # -- threads -------------------------------------------------------
     def _watch_asks(self) -> None:
-        """Hand each permission question the tool writes to the manager, until the turn ends."""
+        """Hand each permission question to the manager while the process runs; close it once idle."""
         while True:
             with self._wake:
                 if self._ended:
@@ -959,6 +1201,9 @@ class _Turn:
                 self.manager._check_asks(self.chat)
             except Exception:  # noqa: BLE001 - a bad question file must never end the reply
                 pass
+            idle = self.idle_for()
+            if idle is not None and idle >= self.manager.live_idle and not self.closing and not self._eof:
+                self.close()
             time.sleep(claude_permit.POLL_SECONDS)
 
     def _push(self, event: dict[str, Any]) -> None:
@@ -974,6 +1219,57 @@ class _Turn:
         except Exception:  # noqa: BLE001 - a closed pipe ends it
             pass
 
+    def _track(self, obj: dict[str, Any]) -> None:
+        """Follow the agents and background commands Claude Code reports (call under ``_wake``)."""
+        subtype, task_id = obj.get("subtype"), obj.get("task_id")
+        if not isinstance(task_id, str) or not task_id or len(task_id) > 100:
+            return
+        status = obj.get("status")
+        if subtype == "task_updated" and isinstance(obj.get("patch"), dict):
+            status = obj["patch"].get("status")
+        if subtype == "task_started":
+            self.tasks[task_id] = True
+        elif subtype == "task_progress":
+            self.tasks.setdefault(task_id, True)  # one that already ended stays ended
+        if isinstance(status, str) and status.lower() in TASK_ENDED:
+            self.tasks[task_id] = False
+        if len(self.tasks) > 200:  # a long session: forget the ones that ended
+            self.tasks = {t: running for t, running in self.tasks.items() if running}
+
+    @staticmethod
+    def _starts_reply(obj: dict[str, Any]) -> bool:
+        """Whether this line, while no reply runs, is Claude Code starting one of its own."""
+        if obj.get("parent_tool_use_id"):
+            return False
+        kind = obj.get("type")
+        if kind == "system":
+            return obj.get("subtype") == "init"
+        return kind in ("assistant", "stream_event")
+
+    def _line(self, obj: dict[str, Any]) -> None:
+        started = False
+        with self._wake:
+            self.last_output = time.monotonic()
+            if obj.get("type") == "system" and str(obj.get("subtype", "")).startswith("task_"):
+                self._track(obj)
+            if not self.active and self._starts_reply(obj):
+                self.active, self.interrupting, started = True, False, True
+                self.translator.begin()
+            waiting = self.active
+        if started:
+            self._push({"kind": "turn_start", "auto": True})
+        if obj.get("type") == "result" and not waiting:
+            return  # no reply is waiting for it
+        for event in self.translator.feed(obj):
+            if event["kind"] == "done":
+                with self._wake:
+                    self.active = False
+                    interrupted, self.interrupting = self.interrupting, False
+                if interrupted:
+                    # Stopped on purpose; the process lives on for the next message.
+                    event = {**event, "ok": True, "error": None, "interrupted": True}
+            self._push(event)
+
     def _read_stdout(self) -> None:
         try:
             for raw in self.process.stdout:
@@ -981,17 +1277,23 @@ class _Turn:
                     obj = json.loads(raw.decode("utf-8", errors="replace"))
                 except ValueError:
                     continue
-                for event in self.translator.feed(obj):
-                    self._push(event)
-        except Exception:  # noqa: BLE001 - a broken pipe ends the turn
+                if isinstance(obj, dict):
+                    self._line(obj)
+        except Exception:  # noqa: BLE001 - a broken pipe ends the process
             pass
         code = None
         try:
             code = self.process.wait()
         except Exception:  # noqa: BLE001
             pass
-        if not self.translator.finished:
-            if self.stopped:
+        with self._wake:
+            self._eof = True
+            replying, self.active = self.active, False
+            gone = [task_id for task_id, running in self.tasks.items() if running]
+            for task_id in gone:
+                self.tasks[task_id] = False
+        if replying and not self.translator.finished:
+            if self.stopped or self.interrupting:
                 self._push({"kind": "done", "ok": True, "error": None, "denials": [], "cost": None, "ms": None,
                             "stopped": True})
             else:
@@ -999,6 +1301,8 @@ class _Turn:
                 tail = b"".join(self._stderr).decode("utf-8", errors="replace").strip()
                 reason = _one_line(tail, 400) if tail else f"Claude Code ended unexpectedly (exit code {code})."
                 self._push({"kind": "done", "ok": False, "error": reason, "denials": [], "cost": None, "ms": None})
+        if gone:
+            self._push({"kind": "agents_gone"})  # the page marks the agents it shows as stopped
         with self._wake:
             self._ended = True
             self._wake.notify()
@@ -1015,15 +1319,24 @@ class _Turn:
                 batch, self._pending = self._pending, []
                 ended = self._ended
             merged: list[dict[str, Any]] = []
+            agents: dict[str, int] = {}  # agent id -> its event in `merged`
             for event in batch:
                 if event["kind"] == "text" and merged and merged[-1]["kind"] == "text":
                     merged[-1] = {"kind": "text", "text": merged[-1]["text"] + event["text"]}
+                elif event["kind"] == "agent" and event["id"] in agents:
+                    # A burst of progress for one agent: the page only needs the latest.
+                    at = agents[event["id"]]
+                    merged[at] = {**merged[at], **event}
                 else:
+                    if event["kind"] == "agent":
+                        agents[event["id"]] = len(merged)
                     merged.append(event)
             for event in merged:
                 finished = event["kind"] == "done"
                 if finished:
                     event = self.manager._turn_done(self, event)
+                elif event["kind"] == "turn_start":
+                    self.manager._turn_begin(self)
                 self.manager._emit("claude_event", {"chat": self.chat.id, **event})
                 if event["kind"] == "tool_result":
                     # The queue hook runs before the result is printed.
@@ -1034,13 +1347,7 @@ class _Turn:
                     self.manager._after_turn(self.chat, event)
             if ended and not self._pending:
                 break
-
-    def stop(self) -> None:
-        self.stopped = True
-        try:
-            self._kill(self.process)
-        except Exception:  # noqa: BLE001 - it may have exited already
-            pass
+        self.manager._live_ended(self)
 
 
 def _popen(argv: list[str], cwd: str, env: dict[str, str]) -> Any:
@@ -1100,8 +1407,15 @@ class ClaudeManager:
         permit_root: Path | None = None,
         permit_timeout: float = PERMIT_TIMEOUT_SECONDS,
         settings_root: Path | None = None,
+        live_idle: float = LIVE_IDLE_SECONDS,
+        stop_grace: float = STOP_GRACE_SECONDS,
+        max_live: int = MAX_LIVE,
     ) -> None:
         self._emit = emit
+        #: How long an idle chat process stays open, how long Stop waits, how many stay open.
+        self.live_idle = live_idle
+        self.stop_grace = stop_grace
+        self.max_live = max_live
         #: One folder per chat holds its queued messages (see :mod:`vaultnotes.claude_queue`).
         self.queue_root = queue_root or default_queue_root()
         #: One folder per chat holds its permission questions (see :mod:`vaultnotes.claude_permit`).
@@ -1332,31 +1646,80 @@ class ClaudeManager:
                 chat = _Chat(secrets.token_hex(16), clean_title(text) or "Chat", project=project_id)
                 self._chats[chat.id] = chat
             chat.denials = {}
-            chat.asks, chat.seen_asks, chat.refused = {}, set(), set()
             chat.opts = {"cwd": cwd, "encrypted_dir": encrypted_dir, "notes_root": notes_root,
                          "phi_notes": phi_notes}
-            permit_folder = self._permit_folder(chat)
-            claude_permit.clear(permit_folder)  # nothing left from an earlier turn
-            try:
-                permit_folder.mkdir(parents=True, exist_ok=True)
-            except OSError:
-                permit_folder = None  # no pop-up this turn: refusals come back as cards
-            args = dict(
-                # Folder and prefix rules stay here: only _auto_answer matches them.
-                session_id=chat.session_id,
-                allowed=chat.allowed | {rule for rule in self.always if not is_wide_rule(rule)},
-                denied=deny_rules(encrypted_dir),
-                prompt=self._prompt(chat, notes_root, encrypted_dir, phi_notes),
-                model=self.model, effort=self.effort, queue_folder=self._queue_folder(chat),
-                permit_folder=permit_folder, permit_timeout=self.permit_timeout,
-            )
-            try:
-                argv = build_args(exe, settings_file=self._settings_file(chat), **args)
-            except OSError:
-                argv = build_args(exe, **args)  # rules back on the command line; fine while short
-            started = self._start(chat, argv, str(cwd), text)
+            prompt = self._prompt(chat, notes_root, encrypted_dir, phi_notes)
+            live = chat.live if chat.live is not None and chat.live.alive() else None
+            if live is not None and live.signature != self._signature(chat, prompt, live.permit):
+                if not live.running_tasks():
+                    live.close()  # a new model, effort or prompt: a new process picks it up
+                    live = None
+                # else agents are working in it: the new pick waits for the next process
+            if live is None or not self._continue(chat, live, text):
+                self._start_process(chat, exe, cwd, encrypted_dir, prompt, text)
         self._changed()
-        return {"chat": started.public()}
+        return {"chat": chat.public()}
+
+    def _signature(self, chat: _Chat, prompt: str, permit: bool) -> tuple[Any, ...]:
+        """What a chat process is started with that a later message may change.
+
+        Rules the user allows reach a process that has the pop-up tool through
+        :meth:`_auto_answer`; only without it are they fixed when it starts.
+        """
+        rules: tuple[Any, ...] = () if permit else (frozenset(chat.allowed | self.always),)
+        return (self.model, self.effort, prompt, *rules)
+
+    def _continue(self, chat: _Chat, live: _Turn, text: str) -> bool:
+        """Send ``text`` into the chat's open process (call under the lock); False when it cannot take it."""
+        live.begin()
+        chat.turn = live
+        if live.write(user_line(text)):
+            chat.updated = _now()
+            return True
+        live.abandon()  # it is ending: a new process takes the message
+        chat.turn = None
+        return False
+
+    def _start_process(
+        self, chat: _Chat, exe: str, cwd: Path, encrypted_dir: Path, prompt: str, text: str,
+    ) -> None:
+        """A new process for the chat, resuming its session, with ``text`` as its first message."""
+        chat.asks, chat.seen_asks, chat.refused = {}, set(), set()
+        permit_folder: Path | None = self._permit_folder(chat)
+        claude_permit.clear(permit_folder)  # nothing left from an earlier process
+        try:
+            permit_folder.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            permit_folder = None  # no pop-up: refusals come back as cards
+        args = dict(
+            # Folder and prefix rules stay here: only _auto_answer matches them.
+            session_id=chat.session_id,
+            allowed=chat.allowed | {rule for rule in self.always if not is_wide_rule(rule)},
+            denied=deny_rules(encrypted_dir), prompt=prompt,
+            model=self.model, effort=self.effort, queue_folder=self._queue_folder(chat),
+            permit_folder=permit_folder, permit_timeout=self.permit_timeout,
+        )
+        try:
+            argv = build_args(exe, settings_file=self._settings_file(chat), **args)
+        except OSError:
+            argv = build_args(exe, **args)  # rules back on the command line; fine while short
+        self._make_room(chat)
+        permit = permit_folder is not None
+        self._start(chat, argv, str(cwd), text, self._signature(chat, prompt, permit), permit)
+
+    def _make_room(self, chat: _Chat) -> None:
+        """With :attr:`max_live` processes open, close the ones idle the longest (call under the lock).
+
+        One with a reply or an agent running is never closed to make room.
+        """
+        lives = [c.live for c in self._chats.values() if c is not chat and c.live is not None and c.live.alive()]
+        extra = len(lives) - self.max_live + 1
+        if extra <= 0:
+            return
+        idle = [(seconds, live) for live in lives if (seconds := live.idle_for()) is not None]
+        idle.sort(key=lambda pair: pair[0], reverse=True)
+        for _, live in idle[:extra]:
+            live.close()
 
     def _open_terminal(
         self, exe: str, command: str, cwd: Path, encrypted_dir: Path, notes_root: Path, phi_notes: bool,
@@ -1374,7 +1737,10 @@ class ClaudeManager:
             ) from exc
         return {"terminal": command}
 
-    def _start(self, chat: _Chat, argv: list[str], cwd: str, text: str) -> _Chat:
+    def _start(
+        self, chat: _Chat, argv: list[str], cwd: str, text: str, signature: tuple[Any, ...] = (),
+        permit: bool = True,
+    ) -> _Chat:
         env = dict(os.environ)
         # Claude Code must wait for the pop-up longer than the pop-up waits for the user.
         # Its default is far longer already; only a lower value the user set is raised.
@@ -1388,28 +1754,55 @@ class ClaudeManager:
             if chat.session_id is None:
                 self._chats.pop(chat.id, None)
             raise ClaudeError("start_failed", f"Claude Code could not be started ({type(exc).__name__}).") from exc
+        # The first message, before the readers start; stdin stays open for the next ones.
         try:
-            process.stdin.write(text.encode("utf-8"))
-            process.stdin.close()
-        except Exception:  # noqa: BLE001 - the reader reports why it ended
+            process.stdin.write(user_line(text))
+            process.stdin.flush()
+        except Exception:  # noqa: BLE001 - the reader reports why the process ended
             pass
+        live = _Turn(self, chat, process, self._kill, signature, active=True, permit=permit)
         chat.updated = _now()
-        chat.turn = _Turn(self, chat, process, self._kill)
+        chat.live = chat.turn = live
         return chat
 
+    def _turn_begin(self, live: _Turn) -> None:
+        """Claude Code started a reply of its own (an agent finished): the chat is replying."""
+        with self._lock:
+            chat = live.chat
+            if chat.live is live and chat.turn is None:
+                chat.turn = live
+                chat.updated = _now()
+
+    def _live_ended(self, live: _Turn) -> None:
+        """A chat's process exited: questions still open have nobody waiting for them any more."""
+        chat = live.chat
+        with self._lock:
+            if chat.turn is live:
+                chat.turn = None
+            if chat.live is not live:
+                return  # a newer process took over: the open questions are its own
+            chat.live = None
+            asks_gone = list(chat.asks)
+            chat.asks, chat.seen_asks = {}, set()
+            claude_permit.clear(self._permit_folder(chat))
+        if asks_gone:
+            self._emit("claude_event", {"chat": chat.id, "kind": "permission_done", "ids": asks_gone,
+                                        "choice": "gone"})
+
     def _turn_done(self, turn: _Turn, event: dict[str, Any]) -> dict[str, Any]:
-        """The reply ended: keep the session, and turn raw denials into cards."""
+        """The reply ended: keep the session, and turn raw denials into cards.
+
+        Pop-ups still open stay: the reply is over, so they are questions from
+        agents still running in the process.  They go when the process ends.
+        """
         chat = turn.chat
         with self._lock:
             if turn.translator.session_id:
                 chat.session_id = turn.translator.session_id
             chat.updated = _now()
-            chat.turn = None
-            # Pop-ups still open have nobody waiting for them any more.
-            asks_gone = list(chat.asks)
-            chat.asks, chat.seen_asks = {}, set()
+            if chat.turn is turn:
+                chat.turn = None
             refused, chat.refused = chat.refused, set()
-            claude_permit.clear(self._permit_folder(chat))
             cards = []
             for item in event.get("denials", []):
                 if item["tool_use_id"] in refused:
@@ -1424,7 +1817,9 @@ class ClaudeManager:
             gone = chat.session_id is None
             if gone:
                 self._chats.pop(chat.id, None)  # it never got going: the page keeps its draft
-        return {**event, "denials": cards, "gone": gone, "asks_gone": asks_gone}
+        if gone and turn.alive():
+            turn.kill()
+        return {**event, "denials": cards, "gone": gone, "asks_gone": []}
 
     # -- permission pop-ups ------------------------------------------
     def _permit_folder(self, chat: _Chat) -> Path:
@@ -1647,7 +2042,8 @@ class ClaudeManager:
         ids = [i for i, _ in leftovers]
         text = "\n\n".join(t.strip() for _, t in leftovers)
         # Not after a stop, an error or a refusal: the user decides what comes next.
-        if done.get("stopped") or not done.get("ok") or done.get("denials") or done.get("gone") or not chat.opts:
+        stopped = done.get("stopped") or done.get("interrupted")
+        if stopped or not done.get("ok") or done.get("denials") or done.get("gone") or not chat.opts:
             self._emit("claude_event", {"chat": chat.id, "kind": "queue_returned", "ids": ids, "text": text})
             return
         self._emit("claude_event", {"chat": chat.id, "kind": "queue_sent", "ids": ids, "text": text})
@@ -1658,11 +2054,18 @@ class ClaudeManager:
                                         "message": exc.message})
 
     def stop(self, chat_id: Any) -> None:
-        """Stop the reply being written in a chat."""
+        """Stop the reply being written in a chat (Claude Code stops its agents too); the process stays."""
         chat = self._chat(chat_id)
         turn = chat.turn
         if turn is not None:
-            turn.stop()
+            turn.interrupt(self.stop_grace)
+
+    def end(self, chat_id: Any) -> None:
+        """End a chat's process: the reply and every agent running in it stop."""
+        chat = self._chat(chat_id)
+        live = chat.live or chat.turn
+        if live is not None:
+            live.kill()
 
     def allow(
         self, chat_id: Any, ids: Any, scope: Any, *, cwd: Path, encrypted_dir: Path, notes_root: Path,
@@ -1692,8 +2095,9 @@ class ClaudeManager:
     def forget(self, chat_id: Any) -> None:
         """Take a chat off the list (Claude Code's own history file is left alone)."""
         chat = self._chat(chat_id)
-        if chat.turn is not None:
-            chat.turn.stop()
+        live = chat.live or chat.turn
+        if live is not None:
+            live.kill()
         with self._lock:
             self._chats.pop(chat.id, None)
             chat.queued = {}
@@ -1709,7 +2113,8 @@ class ClaudeManager:
         return read_history(chat.session_id, cwd) if chat.session_id else []
 
     def stop_all(self) -> None:
+        """The app is closing: end every chat process (agents included)."""
         with self._lock:
-            turns = [c.turn for c in self._chats.values() if c.turn is not None]
-        for turn in turns:
-            turn.stop()
+            lives = {id(p): p for c in self._chats.values() for p in (c.live, c.turn) if p is not None}
+        for live in lives.values():
+            live.kill()

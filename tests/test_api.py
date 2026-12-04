@@ -618,6 +618,7 @@ BRIDGE_SURFACE = [
     "claude_disable",
     "claude_send",
     "claude_stop",
+    "claude_end",
     "claude_queue",
     "claude_unqueue",
     "mcp_state",

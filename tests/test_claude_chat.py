@@ -7,6 +7,7 @@ start Claude Code or touch the network.
 from __future__ import annotations
 
 import json
+import queue
 import subprocess
 import sys
 import threading
@@ -38,6 +39,7 @@ from vaultnotes.claude_chat import (
     read_history,
     summarize_tool,
     terminal_command,
+    user_line,
     wide_covers,
     wide_rule,
 )
@@ -84,12 +86,19 @@ class FakeStdin:
     def write(self, data: bytes) -> None:
         self.data += data
 
+    def flush(self) -> None:
+        pass
+
     def close(self) -> None:
         self.closed = True
 
 
 class FakeProcess:
-    """Prints ``lines`` and ends; with ``hold`` it waits until it is killed."""
+    """Prints ``lines`` and ends; with ``hold`` it waits until it is killed.
+
+    It counts as exited (``poll``) once its last line is out, so a message sent
+    after its reply goes to a new process, as with a real one that exited.
+    """
 
     def __init__(self, lines: list[bytes], *, code: int = 0, stderr: bytes = b"", hold: bool = False) -> None:
         self.stdin = FakeStdin()
@@ -100,12 +109,27 @@ class FakeProcess:
         self._killed = threading.Event()
         self._hold = hold
         self.killed = False
+        self.exited = False
         self.stdout = self._out()
 
+    def _last(self, lines: list[bytes]):
+        """Yield ``lines``, counting as exited once the last one is out."""
+        for index, item in enumerate(lines):
+            if index == len(lines) - 1:
+                self.exited = True
+            yield item
+        self.exited = True
+
     def _out(self):
+        if not self._hold:
+            yield from self._last(self._lines)
+            return
         yield from self._lines
-        if self._hold:
-            self._killed.wait(5)
+        self._killed.wait(5)
+        self.exited = True
+
+    def poll(self) -> int | None:
+        return self._code if self.exited else None
 
     def wait(self) -> int:
         return self._code
@@ -126,7 +150,7 @@ def settings_of(argv: list[str]) -> dict[str, Any]:
 class Harness:
     """A manager with a fake spawn; ``replies`` is what each next process prints."""
 
-    def __init__(self, tmp_path: Path, replies: list[FakeProcess]) -> None:
+    def __init__(self, tmp_path: Path, replies: list[Any], **manager_kw: Any) -> None:
         self.events: list[dict[str, Any]] = []
         self.spawned: list[tuple[list[str], str, FakeProcess]] = []
         #: ``--settings`` of each spawn, read when it started (the file is rewritten each turn).
@@ -141,7 +165,7 @@ class Harness:
         self.permit_root = tmp_path / "permit"
         self.manager = ClaudeManager(
             self._emit, self._changed, spawn=self._spawn, find=lambda: "claude", kill=lambda p: p.kill(),
-            queue_root=self.queue_root, permit_root=self.permit_root,
+            queue_root=self.queue_root, permit_root=self.permit_root, **{"stop_grace": 0.3, **manager_kw},
         )
 
     def _emit(self, name: str, data: dict[str, Any]) -> None:
@@ -227,11 +251,67 @@ def test_tool_calls_and_their_results() -> None:
     assert len(res[0]["preview"]) < 900
 
 
-def test_a_sub_agents_chatter_is_ignored() -> None:
+def test_a_sub_agents_own_messages_are_not_drawn() -> None:
     tr = Translator()
     obj = json.loads(assistant([{"type": "text", "text": "inner"}]))
     obj["parent_tool_use_id"] = "toolu_x"
     assert tr.feed(obj) == []
+
+
+def task(subtype: str, **extra: Any) -> dict[str, Any]:
+    """A ``system`` task line shaped like Claude Code 2.1's."""
+    return {"type": "system", "subtype": subtype, "task_id": "a5749c51e2f0e47af", "session_id": SESSION,
+            "tool_use_id": "toolu_vrtx_01", **extra}
+
+
+def test_an_agent_is_followed_from_start_to_finish() -> None:
+    tr = Translator()
+    (started,) = tr.feed(task("task_started", description="Spike iText\nfork", subagent_type="general-purpose",
+                              is_backgrounded=True, task_type="local_agent", prompt="secret long prompt"))
+    assert started == {"kind": "agent", "id": "a5749c51e2f0e47af", "state": "running", "title": "Spike iText fork",
+                       "type": "general-purpose", "background": True}
+    (progress,) = tr.feed(task("task_progress", description="Reading a.txt", last_tool_name="Read",
+                               usage={"total_tokens": 9, "tool_uses": 3, "duration_ms": 1200}))
+    assert progress == {"kind": "agent", "id": "a5749c51e2f0e47af", "state": "running", "now": "Reading a.txt",
+                        "tools": 3, "ms": 1200}
+    (updated,) = tr.feed(task("task_updated", patch={"status": "completed", "end_time": 1}))
+    assert updated["state"] == "done"
+    (note,) = tr.feed(task("task_notification", status="completed", summary="x" * 900, output_file="C:/t/a.output",
+                           usage={"tool_uses": 4, "duration_ms": 2000}))
+    assert note["state"] == "done" and note["tools"] == 4 and len(note["now"]) <= 200
+    assert "output_file" not in note and "prompt" not in started  # paths and prompts stay out of the page
+
+
+def test_agent_states_and_background_commands() -> None:
+    tr = Translator()
+    for status, state in (("failed", "failed"), ("killed", "stopped"), ("running", "running"), ("error", "failed")):
+        assert tr.feed(task("task_notification", status=status))[0]["state"] == state
+    (cmd,) = tr.feed(task("task_started", description="dotnet test", task_type="local_bash"))
+    assert cmd["type"] == "command" and cmd["background"] is False
+
+
+def test_bad_task_lines_are_ignored() -> None:
+    tr = Translator()
+    for junk in (task("task_started", task_id="../x"), task("task_started", task_id=5), task("hook_started"),
+                 task("task_notification", status=None), task("task_updated", patch="done"),
+                 {"type": "system", "subtype": "init"}):
+        assert tr.feed(junk) == []
+
+
+def test_a_burst_of_agent_progress_reaches_the_page_as_its_latest_state(tmp_path: Path) -> None:
+    h = Harness(tmp_path, [reply(
+        line(task("task_started", description="List files", subagent_type="Explore")),
+        *[line(task("task_progress", description=f"Step {i}", usage={"tool_uses": i, "duration_ms": i}))
+          for i in range(1, 30)],
+        line(task("task_notification", status="completed", summary="Found 3")),
+        result(),
+    )])
+    h.send(None, "go")
+    agents = [e for e in h.events if e["kind"] == "agent"]
+    assert 1 <= len(agents) <= 31
+    assert any(e.get("title") == "List files" for e in agents)
+    assert agents[-1]["state"] == "done" and agents[-1]["now"] == "Found 3"
+    assert h.kinds()[-1] == "done"
 
 
 def test_junk_lines_are_ignored() -> None:
@@ -348,9 +428,12 @@ def test_a_reply_streams_and_the_chat_is_saved(tmp_path: Path) -> None:
     assert h.kinds() == ["text", "tool", "tool_result", "done"]
     assert h.events[0] == {"chat": chat_id, "kind": "text", "text": "Hello"}  # one flush, merged
     assert h.events[-1]["gone"] is False and h.events[-1]["ok"] is True
-    # The message went in on stdin, never on the command line.
+    # The message went in on stdin as one JSON line, never on the command line,
+    # and stdin stays open for the next one.
     argv, cwd, proc = h.spawned[0]
-    assert proc.stdin.data == b"  Summarize my notes\nplease  " and proc.stdin.closed
+    assert json.loads(proc.stdin.data) == {
+        "type": "user", "message": {"role": "user", "content": "  Summarize my notes\nplease  "}}
+    assert proc.stdin.data.endswith(b"\n") and not proc.stdin.closed
     assert "Summarize" not in " ".join(argv)
     assert cwd == str(h.root)
     assert h.manager.dump() == [{"id": chat_id, "session": SESSION, "title": "Summarize my notes",
@@ -476,7 +559,7 @@ def test_skills_still_go_to_claude(tmp_path: Path) -> None:
     h = Harness(tmp_path, [reply(result())])
     h.manager._console = lambda *a: pytest.fail("a skill must not open a terminal")
     h.send(None, "/review-pr 123")
-    assert h.spawned[0][2].stdin.data == b"/review-pr 123"
+    assert h.spawned[0][2].stdin.data == user_line("/review-pr 123")
 
 
 def test_only_a_few_replies_run_at_once(tmp_path: Path) -> None:
@@ -857,8 +940,9 @@ class GatedProcess(FakeProcess):
         yield from self._lines
         while not self._gate.wait(0.01):
             if self.killed:
+                self.exited = True
                 return
-        yield from self._after
+        yield from self._last(self._after)
 
     def go(self) -> None:
         self._gate.set()
@@ -974,7 +1058,8 @@ def test_a_message_left_over_goes_out_as_the_next_one(tmp_path: Path) -> None:
     assert eventually(lambda: len(h.spawned) == 2)
     assert {"chat": chat_id, "kind": "queue_sent", "ids": [first, second], "text": "two\n\nthree"} in h.events
     argv, _, nxt = h.spawned[1]
-    assert nxt.stdin.data == b"two\n\nthree" and argv[argv.index("--resume") + 1] == SESSION
+    assert eventually(lambda: nxt.stdin.data == user_line("two\n\nthree"))
+    assert argv[argv.index("--resume") + 1] == SESSION
     assert eventually(lambda: not h.manager.chats()[0]["running"])
 
 
@@ -1053,8 +1138,9 @@ class AskingProcess(FakeProcess):
         yield from self._before
         while not self._gate.wait(0.02):
             if self._killed.is_set():
+                self.exited = True
                 return
-        yield from self._after
+        yield from self._last(self._after)
 
 
 def tool_asks(folder: Path, request: dict[str, Any], timeout: float = 5) -> tuple[threading.Thread, dict[str, Any]]:
@@ -1391,7 +1477,7 @@ def test_the_encrypted_vault_is_refused_without_asking(tmp_path: Path) -> None:
     h.wait()
 
 
-def test_an_open_question_is_refused_when_the_reply_ends(tmp_path: Path) -> None:
+def test_an_open_question_is_refused_when_the_process_ends(tmp_path: Path) -> None:
     gate = threading.Event()
     h = Harness(tmp_path, [AskingProcess([message_start()], [result()], gate)])
     chat_id = h.send(None, "write", wait=False)["chat"]["id"]
@@ -1400,7 +1486,10 @@ def test_an_open_question_is_refused_when_the_reply_ends(tmp_path: Path) -> None
     ev = first(h, "permission")
     gate.set()
     h.wait()
-    assert first(h, "done")["asks_gone"] == [ev["id"]]
+    # The reply's end leaves it (an agent may still be asking); the process's end takes it away.
+    assert first(h, "done")["asks_gone"] == []
+    assert eventually(lambda: {"chat": chat_id, "kind": "permission_done", "ids": [ev["id"]], "choice": "gone"}
+                      in h.events)
     thread.join(3)
     assert box["answer"] == (False, claude_permit.DENIED_GONE)
     assert not folder.exists()
@@ -1559,3 +1648,217 @@ def test_projects_need_the_claude_space_on(tmp_path: Path) -> None:
     api = make_api(tmp_path, FakeWindow())
     assert api.claude_project_save(None, "P", "")["error"] == "claude_off"
     assert api.claude_state()["projects"] == []
+
+
+# ----------------------------------------------------------------------
+# One open process per chat: agents keep working between messages
+# ----------------------------------------------------------------------
+def init_line() -> bytes:
+    return line({"type": "system", "subtype": "init", "session_id": SESSION})
+
+
+def task_line(subtype: str, task_id: str = "a1", **extra: Any) -> bytes:
+    return line({"type": "system", "subtype": subtype, "task_id": task_id, "session_id": SESSION, **extra})
+
+
+class LiveProcess:
+    """Stays open like a real chat process.
+
+    Each message written to stdin gets the next of ``replies``; :meth:`emit`
+    prints lines by itself (an agent finishing); an interrupt gets Claude
+    Code's interrupted ``result`` unless the process is ``deaf``.
+    """
+
+    def __init__(self, replies: list[list[bytes]], *, deaf: bool = False) -> None:
+        self.pid = 4343
+        self._replies = list(replies)
+        self._lines: queue.Queue[bytes | None] = queue.Queue()
+        self.written: list[dict[str, Any]] = []
+        self.deaf = deaf
+        self.killed = self.closed = self.exited = False
+        self.stdin = self
+        self.stderr = iter([])
+        self.stdout = self._out()
+
+    # what the manager writes
+    def write(self, data: bytes) -> None:
+        if self.closed or self.exited:
+            raise BrokenPipeError("closed")
+        for raw in data.splitlines():
+            obj = json.loads(raw)
+            self.written.append(obj)
+            if obj["type"] == "user":
+                self.emit(*(self._replies.pop(0) if self._replies else [result()]))
+            elif obj["type"] == "control_request" and not self.deaf:
+                self.emit(line({"type": "control_response", "response": {"subtype": "success",
+                                                                        "request_id": obj["request_id"]}}),
+                          result(subtype="error_during_execution", is_error=True))
+
+    def flush(self) -> None:
+        pass
+
+    def close(self) -> None:
+        self.closed = True
+        self._lines.put(None)
+
+    # what the test does
+    def emit(self, *lines: bytes) -> None:
+        for item in lines:
+            self._lines.put(item)
+
+    def messages(self) -> list[str]:
+        return [w["message"]["content"] for w in self.written if w["type"] == "user"]
+
+    # what the reader sees
+    def _out(self):
+        while True:
+            try:
+                item = self._lines.get(timeout=10)
+            except queue.Empty:
+                item = None
+            if item is None:
+                self.exited = True
+                return
+            yield item
+
+    def kill(self) -> None:
+        self.killed = True
+        self._lines.put(None)
+
+    def poll(self) -> int | None:
+        return 0 if self.exited else None
+
+    def wait(self) -> int:
+        return 0
+
+
+def page_kinds(h: Harness) -> list[str]:
+    """What the page was told, leaving out the agent panel's own events."""
+    return [k for k in h.kinds() if k != "agent"]
+
+
+def test_the_next_message_goes_into_the_same_open_process(tmp_path: Path) -> None:
+    live = LiveProcess([[init_line(), delta("a"), result()], [init_line(), delta("b"), result()]])
+    h = Harness(tmp_path, [live])
+    chat_id = h.send(None, "one")["chat"]["id"]
+    h.send(chat_id, "two")
+    assert len(h.spawned) == 1 and live.messages() == ["one", "two"]
+    assert page_kinds(h) == ["text", "done"] and first(h, "text")["text"] == "b"
+    assert not live.closed and not live.killed
+
+
+def test_an_agent_that_finishes_after_the_reply_gets_a_reply_of_its_own(tmp_path: Path) -> None:
+    live = LiveProcess([[
+        init_line(), assistant([{"type": "tool_use", "id": "t1", "name": "Agent", "input": {"description": "Check"}}]),
+        task_line("task_started", "a1", tool_use_id="t1", description="Check", is_backgrounded=True),
+        line({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1",
+                                                       "content": "Async agent launched"}]}}),
+        delta("Started it."), result(),
+    ]])
+    h = Harness(tmp_path, [live])
+    chat_id = h.send(None, "check in the background")["chat"]["id"]
+    row = h.manager.chats()[0]
+    assert row["running"] is False and row["agents"] == 1  # the reply ended, the agent did not
+    h._done.clear()
+    h.events.clear()
+    live.emit(task_line("task_progress", "a1", description="Reading a.md"))
+    live.emit(task_line("task_notification", "a1", status="completed", summary="done"), init_line())
+    assert eventually(lambda: h.manager.chats()[0]["running"])  # Claude is replying by itself
+    live.emit(delta("The agent found it."), result())
+    h.wait()
+    assert page_kinds(h) == ["turn_start", "text", "done"]
+    assert {"chat": chat_id, "kind": "turn_start", "auto": True} in h.events
+    assert h.manager.chats()[0]["agents"] == 0 and len(h.spawned) == 1
+
+
+def test_stop_interrupts_the_reply_and_keeps_the_process(tmp_path: Path) -> None:
+    live = LiveProcess([[init_line(), message_start(), delta("long")], [init_line(), delta("ok"), result()]])
+    h = Harness(tmp_path, [live])
+    chat_id = h.send(None, "write a lot", wait=False)["chat"]["id"]
+    first(h, "text")
+    h.manager.stop(chat_id)
+    h.wait()
+    done = h.events[-1]
+    assert done["kind"] == "done" and done["interrupted"] is True and done["ok"] is True
+    assert "stopped" not in done  # the agent panel keeps its agents running
+    assert live.written[-1]["type"] == "control_request"
+    assert live.written[-1]["request"] == {"subtype": "interrupt"}
+    assert not live.killed
+    h.send(chat_id, "next")
+    assert len(h.spawned) == 1 and live.messages() == ["write a lot", "next"]
+
+
+def test_stop_ends_a_process_that_does_not_stop(tmp_path: Path) -> None:
+    live = LiveProcess([[init_line(), delta("x")]], deaf=True)
+    h = Harness(tmp_path, [live])
+    chat_id = h.send(None, "go", wait=False)["chat"]["id"]
+    first(h, "text")
+    h.manager.stop(chat_id)
+    h.wait()
+    assert live.killed and h.events[-1].get("stopped") is True
+
+
+def test_agents_still_running_when_the_process_ends_are_reported_gone(tmp_path: Path) -> None:
+    live = LiveProcess([[init_line(), task_line("task_started", "a1"), task_line("task_started", "b2"),
+                         task_line("task_updated", "b2", patch={"status": "completed"}), result()]])
+    h = Harness(tmp_path, [live])
+    chat_id = h.send(None, "go")["chat"]["id"]
+    assert h.manager.chats()[0]["agents"] == 1
+    h.events.clear()
+    h.manager.end(chat_id)
+    assert eventually(lambda: {"chat": chat_id, "kind": "agents_gone"} in h.events)
+    assert live.killed and "done" not in h.kinds()  # no reply was running
+    assert eventually(lambda: h.manager.chats()[0]["agents"] == 0)
+
+
+def test_a_new_model_needs_a_new_process_but_not_while_an_agent_works(tmp_path: Path) -> None:
+    first_live = LiveProcess([[init_line(), result()], [init_line(), result()]])
+    second_live = LiveProcess([[init_line(), result()]])
+    h = Harness(tmp_path, [first_live, second_live])
+    chat_id = h.send(None, "one")["chat"]["id"]
+    first_live.emit(task_line("task_started", "a1"))
+    assert eventually(lambda: h.manager.chats()[0]["agents"] == 1)
+    h.manager.set_choice("haiku", "low")
+    h.send(chat_id, "two")  # an agent is working: it stays in the old process
+    assert len(h.spawned) == 1 and not first_live.closed
+    first_live.emit(task_line("task_notification", "a1", status="completed"))
+    assert eventually(lambda: h.manager.chats()[0]["agents"] == 0)
+    h.send(chat_id, "three")
+    assert len(h.spawned) == 2 and first_live.closed
+    argv = h.spawned[1][0]
+    assert argv[argv.index("--model") + 1] == "haiku" and argv[argv.index("--resume") + 1] == SESSION
+    assert second_live.messages() == ["three"]
+
+
+def test_an_idle_process_closes_itself_but_not_while_an_agent_works(tmp_path: Path) -> None:
+    live = LiveProcess([[init_line(), task_line("task_started", "a1"), result()]])
+    h = Harness(tmp_path, [live, LiveProcess([[init_line(), result()]])], live_idle=0.2)
+    chat_id = h.send(None, "go")["chat"]["id"]
+    time.sleep(0.6)
+    assert not live.closed  # its agent is still working
+    live.emit(task_line("task_notification", "a1", status="completed"))
+    assert eventually(lambda: live.closed)
+    h.send(chat_id, "later")  # the next message starts a new process on the same session
+    assert len(h.spawned) == 2 and "--resume" in h.spawned[1][0]
+
+
+def test_an_agents_question_still_pops_up_after_the_reply_ends(tmp_path: Path) -> None:
+    live = LiveProcess([[init_line(), task_line("task_started", "a1", is_backgrounded=True), result()]])
+    h = Harness(tmp_path, [live])
+    chat_id = h.send(None, "go")["chat"]["id"]
+    thread, box = tool_asks(h.permit_root / chat_id, WRITE_REQ)
+    ev = first(h, "permission")
+    h.manager.answer_permission(chat_id, ev["id"], "once")
+    thread.join(3)
+    assert box["answer"][0] is True
+
+
+def test_the_longest_idle_process_closes_to_make_room(tmp_path: Path) -> None:
+    lives = [LiveProcess([[init_line(), result()]]) for _ in range(3)]
+    h = Harness(tmp_path, lives, max_live=2)
+    h.send(None, "a")
+    time.sleep(0.05)
+    h.send(None, "b")
+    assert not lives[0].closed
+    h.send(None, "c")
+    assert lives[0].closed and not lives[1].closed and not lives[2].closed
