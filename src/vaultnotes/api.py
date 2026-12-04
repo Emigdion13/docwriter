@@ -2918,6 +2918,13 @@ class Api:
         return {"ok": True, "events": self.claude.history(chat_id, self.config.notes_root)}
 
     @bridge_method
+    def claude_seen(self, chat_id: str) -> dict[str, Any]:
+        """The user opened a chat whose reply had ended: it no longer waits for them."""
+        self._require_claude()
+        changed = self.claude.seen(chat_id)
+        return {"ok": True, "changed": changed, "chats": self.claude.chats()}
+
+    @bridge_method
     def claude_forget(self, chat_id: str) -> dict[str, Any]:
         """Take a chat off the list (Claude Code's own history file is left alone)."""
         self.claude.forget(chat_id)

@@ -569,6 +569,8 @@ async function flushSave() {
 function claudeEntrySub(c = claudeView?.getState()) {
   if (!c?.enabled) return c && c.available === false ? 'Not installed' : 'Off';
   if (c.running) return 'Answering…';
+  const waiting = c.chats.filter(x => x.status === 'ask' || x.status === 'reply').length;
+  if (waiting) return `${waiting} need${waiting === 1 ? 's' : ''} you`;
   const n = c.chats.length;
   return n ? `${n} chat${n === 1 ? '' : 's'}` : 'Ask anything';
 }

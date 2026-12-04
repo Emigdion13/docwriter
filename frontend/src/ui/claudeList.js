@@ -4,7 +4,8 @@
    the chats that are in no project, newest first.  Opening a project shows
    only its chats, and a new chat there starts with the project's
    instructions.  The ✕ takes a chat off the list (Claude Code keeps its own
-   history file).  A dot shows a chat that is still being answered.
+   history file).  Each row's icon colour shows its status: working, needs
+   you (a pop-up, or a reply not opened yet), posted, or failed.
    ================================================================= */
 
 import { icon } from '../icons.js';
@@ -21,6 +22,38 @@ function when(stamp) {
 }
 
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+/* Python's chat status (claude_chat._Chat.status), shown as the icon's colour
+   and a word under the title, so a glance tells which chats need you. */
+const STATUS = {
+  working: 'Working…',
+  ask: 'Needs your OK',
+  reply: 'New reply',
+  posted: 'Posted',
+  failed: 'Failed',
+  idle: ''
+};
+/* A project shows its most urgent chat. */
+const URGENCY = ['ask', 'reply', 'failed', 'working', 'posted', 'idle'];
+const needsYou = (status) => status === 'ask' || status === 'reply';
+
+function statusOf(chat) {
+  if (chat.status in STATUS) return chat.status;
+  return chat.running ? 'working' : 'idle';
+}
+
+function mostUrgent(chats) {
+  let best = 'idle';
+  for (const c of chats) {
+    const s = statusOf(c);
+    if (URGENCY.indexOf(s) < URGENCY.indexOf(best)) best = s;
+  }
+  return best;
+}
+
+function setStatusClass(el, status) {
+  for (const s of Object.keys(STATUS)) el.classList.toggle(`st-${s}`, s === status);
+}
 
 export function createClaudeList({ onOpen, onNew, onForget, onOpenProject, onEditProject }) {
   const section = document.createElement('section');
@@ -129,16 +162,18 @@ export function createClaudeList({ onOpen, onNew, onForget, onOpenProject, onEdi
     // rule 12a: a title is what someone typed, so it is text, never HTML
     const title = chat.title || 'Chat';
     open.querySelector('.nm').textContent = title;
-    const time = chat.running ? 'Answering…' : when(chat.updated);
+    const status = statusOf(chat);
+    const label = STATUS[status];
+    const time = status === 'working' ? label : [label, when(chat.updated)].filter(Boolean).join(' · ');
     open.querySelector('.sub').textContent = projectName ? `${projectName} · ${time}` : time;
-    open.classList.toggle('is-running', !!chat.running);
-    open.title = title;
+    setStatusClass(open, status);
+    open.title = label ? `${title} (${label.replace('…', '')})` : title;
 
     el.append(open, smallButton('cl-x', `Remove “${title}” from the list`, 'Remove from the list', 'x'));
     return el;
   }
 
-  function projectRow(project, running) {
+  function projectRow(project, chats) {
     const el = document.createElement('div');
     el.className = 'cmd-row cl-row cl-proj-row';
     el.setAttribute('role', 'listitem');
@@ -149,8 +184,14 @@ export function createClaudeList({ onOpen, onNew, onForget, onOpenProject, onEdi
     open.className = 'sql-open cl-open';
     open.innerHTML = `<span class="ic cl-proj-ic">${icon('folder', 15)}</span><span class="txt"><span class="nm"></span><span class="sub"></span></span><span class="cl-dot"></span>`;
     open.querySelector('.nm').textContent = project.name;
-    open.querySelector('.sub').textContent = plural(project.chats || 0, 'chat');
-    open.classList.toggle('is-running', running);
+    const waiting = chats.filter(c => needsYou(statusOf(c))).length;
+    const working = chats.filter(c => statusOf(c) === 'working').length;
+    open.querySelector('.sub').textContent = [
+      plural(project.chats || 0, 'chat'),
+      waiting ? `${waiting} need${waiting === 1 ? 's' : ''} you` : '',
+      working ? `${working} working` : ''
+    ].filter(Boolean).join(' · ');
+    setStatusClass(open, mostUrgent(chats));
     open.title = `Open “${project.name}”`;
 
     el.append(open, smallButton('cl-proj-edit', `Edit “${project.name}”`, 'Edit the name and instructions', 'edit'));
@@ -217,9 +258,8 @@ export function createClaudeList({ onOpen, onNew, onForget, onOpenProject, onEdi
       // A filter looks through every chat, and says which project each one is in.
       const chatsShown = q ? last.chats.filter(matches) : loose;
       const projShown = projects.filter(p => !q || p.name.toLowerCase().includes(q));
-      const running = new Set(last.chats.filter(c => c.running && c.project).map(c => c.project));
       const projRows = projShown.length
-        ? projShown.map(p => projectRow(p, running.has(p.id)))
+        ? projShown.map(p => projectRow(p, last.chats.filter(c => c.project === p.id)))
         : [empty(q ? 'No project matches.' : 'No projects yet. A project keeps instructions its chats start with.')];
       const chatRows = chatsShown.length
         ? chatsShown.map(c => chatRow(c, last.activeId, q ? byId.get(c.project)?.name : ''))
@@ -228,8 +268,10 @@ export function createClaudeList({ onOpen, onNew, onForget, onOpenProject, onEdi
         sectionEl('Projects', projRows, newProjectButton()),
         sectionEl('Chats', chatRows)
       );
+      const waiting = last.chats.filter(c => needsYou(statusOf(c))).length;
       section.querySelector('#cl-count').textContent =
-        `${plural(last.chats.length, 'chat')} · ${plural(projects.length, 'project')}`;
+        `${plural(last.chats.length, 'chat')} · ${plural(projects.length, 'project')}` +
+        (waiting ? ` · ${waiting} need${waiting === 1 ? 's' : ''} you` : '');
     }
     section.classList.toggle('is-off', !last.enabled);
     filter.disabled = !last.enabled;

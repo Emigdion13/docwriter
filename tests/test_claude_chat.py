@@ -36,6 +36,7 @@ from vaultnotes.claude_chat import (
     folder_ok,
     history_path,
     is_hook_block,
+    is_post_tool,
     names_folder,
     read_history,
     summarize_tool,
@@ -438,7 +439,8 @@ def test_a_reply_streams_and_the_chat_is_saved(tmp_path: Path) -> None:
     assert "Summarize" not in " ".join(argv)
     assert cwd == str(h.root)
     assert h.manager.dump() == [{"id": chat_id, "session": SESSION, "title": "Summarize my notes",
-                                 "updated": h.manager.dump()[0]["updated"]}]
+                                 "updated": h.manager.dump()[0]["updated"],
+                                 "outcome": "replied", "unseen": True}]
     assert eventually(lambda: h.changes >= 1)
 
 
@@ -639,6 +641,138 @@ def test_a_new_message_forgets_old_denials(tmp_path: Path) -> None:
     h.send(chat_id, "never mind")
     with pytest.raises(ClaudeError):
         h.manager.allow(chat_id, ["t7"], "exact", cwd=h.root, encrypted_dir=h.encrypted, notes_root=h.root)
+
+
+# ----------------------------------------------------------------------
+# The status the chat list shows
+# ----------------------------------------------------------------------
+SLACK_SEND = "mcp__plugin_slack_slack__slack_send_message"
+
+
+def status_of(h: Harness, chat_id: str) -> str:
+    return next(c["status"] for c in h.manager.chats() if c["id"] == chat_id)
+
+
+def posting_reply(tool: str = SLACK_SEND, *, failed: bool = False) -> FakeProcess:
+    return reply(
+        assistant([{"type": "tool_use", "id": "tp", "name": tool, "input": {"text": "hi"}}]),
+        line({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "tp", "content": "x", "is_error": failed}]}}),
+        result(),
+    )
+
+
+@pytest.mark.parametrize(("name", "posts"), [
+    (SLACK_SEND, True),
+    ("mcp__slack__slack_schedule_message", True),
+    ("mcp__atlassian__addOrEditJiraIssueComment", True),
+    ("mcp__atlassian__createJiraIssue", True),
+    ("mcp__plugin_slack_slack__slack_send_message_draft", False),  # a draft is not posted
+    ("mcp__atlassian__getJiraIssue", False),
+    ("slack_send_message", False),  # not an MCP tool
+    ("Bash", False), (None, False), (5, False),
+])
+def test_which_tools_count_as_posting(name: Any, posts: bool) -> None:
+    assert is_post_tool(name) is posts
+
+
+def test_a_plain_reply_waits_until_the_chat_is_opened(tmp_path: Path) -> None:
+    h = Harness(tmp_path, [reply(delta("hi"), result())])
+    chat_id = h.send(None, "hello")["chat"]["id"]
+    assert status_of(h, chat_id) == "reply"
+    before = h.changes
+    assert h.manager.seen(chat_id) is True
+    assert status_of(h, chat_id) == "idle"
+    assert h.changes == before + 1  # saved, so a restart keeps it seen
+    assert h.manager.seen(chat_id) is False
+    assert "unseen" not in h.manager.dump()[0]
+
+
+def test_a_reply_that_posts_shows_posted(tmp_path: Path) -> None:
+    h = Harness(tmp_path, [posting_reply(), reply(delta("ok"), result())])
+    chat_id = h.send(None, "post it")["chat"]["id"]
+    assert status_of(h, chat_id) == "posted"
+    h.manager.seen(chat_id)
+    assert status_of(h, chat_id) == "posted"  # still done after it is opened
+    h.send(chat_id, "thanks")  # the next reply posts nothing
+    assert status_of(h, chat_id) == "reply"
+
+
+def test_a_post_that_failed_or_was_blocked_is_not_posted(tmp_path: Path) -> None:
+    h = Harness(tmp_path, [posting_reply(failed=True)])
+    chat_id = h.send(None, "post it")["chat"]["id"]
+    assert status_of(h, chat_id) == "reply"
+
+
+def test_failed_denied_and_stopped_replies(tmp_path: Path) -> None:
+    h = Harness(tmp_path, [
+        reply(result(subtype="error_max_turns", is_error=True, result="Too long")),
+        denial_reply(),
+        reply(delta("a"), hold=True),
+    ])
+    chat_id = h.send(None, "one")["chat"]["id"]
+    assert status_of(h, chat_id) == "failed"
+    h.manager.seen(chat_id)
+    assert status_of(h, chat_id) == "failed"  # stays red until the next message
+    h.send(chat_id, "write it")
+    assert status_of(h, chat_id) == "ask"  # Allow cards wait for the user
+    h.send(chat_id, "three", wait=False)
+    assert status_of(h, chat_id) == "working"
+    h.manager.stop(chat_id)
+    h.wait()
+    assert status_of(h, chat_id) == "idle"  # the user stopped it, so they know
+
+
+def test_a_pop_up_shows_the_chat_waiting_for_the_user(tmp_path: Path) -> None:
+    gate = threading.Event()
+    h = Harness(tmp_path, [AskingProcess([message_start()], [result()], gate)])
+    chat_id = h.send(None, "write it", wait=False)["chat"]["id"]
+    assert status_of(h, chat_id) == "working"
+    thread, _ = tool_asks(h.permit_root / chat_id, WRITE_REQ)
+    ev = first(h, "permission")
+    assert status_of(h, chat_id) == "ask"
+    h.manager.answer_permission(chat_id, ev["id"], "once")
+    thread.join(3)
+    assert status_of(h, chat_id) == "working"
+    gate.set()
+    h.wait()
+    assert status_of(h, chat_id) == "reply"
+
+
+def test_posted_is_per_reply_in_a_process_kept_open() -> None:
+    tr = Translator()
+    tr.feed(json.loads(assistant([{"type": "tool_use", "id": "tp", "name": SLACK_SEND, "input": {}}])))
+    tr.feed({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tp", "content": "x"}]}})
+    assert tr.posted is True
+    tr.begin()  # the next reply in the same process
+    assert tr.posted is False
+
+
+def test_agents_still_running_show_working_and_their_pop_ups_ask() -> None:
+    manager = ClaudeManager(lambda *_: None)
+    manager.load([{"id": "a" * 32, "session": SESSION, "title": "t", "outcome": "replied", "unseen": True}])
+    chat = manager._chat("a" * 32)
+    assert chat.status() == "reply"
+    assert chat.status(agents=2) == "working"
+    chat.asks["x"] = WRITE_REQ  # an agent's question, after the reply ended
+    assert chat.status(agents=2) == "ask"
+
+
+def test_the_status_survives_a_restart() -> None:
+    manager = ClaudeManager(lambda *_: None)
+    base = {"session": SESSION, "title": "t", "updated": "2026-01-01T00:00:00+00:00"}
+    manager.load([
+        {**base, "id": "a" * 32, "outcome": "posted"},
+        {**base, "id": "b" * 32, "outcome": "replied", "unseen": True},
+        {**base, "id": "c" * 32, "outcome": "denied", "unseen": True},  # its cards are gone
+        {**base, "id": "d" * 32, "outcome": "bogus", "unseen": "yes"},
+        {**base, "id": "e" * 32, "outcome": "failed"},
+    ])
+    assert {c["id"][0]: c["status"] for c in manager.chats()} == {
+        "a": "posted", "b": "reply", "c": "reply", "d": "idle", "e": "failed"}
+    dumped = {c["id"][0]: c for c in manager.dump()}
+    assert dumped["a"]["outcome"] == "posted" and "unseen" not in dumped["a"]
+    assert dumped["b"]["unseen"] is True and "outcome" not in dumped["d"]
 
 
 # ----------------------------------------------------------------------

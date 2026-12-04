@@ -115,6 +115,25 @@ SESSION_ID_RE = re.compile(r"^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{1
 #: Long enough for MCP tools (``mcp__<server>__<tool>``); a server name may have hyphens.
 TOOL_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,127}$")
 
+#: MCP tools whose success means an answer went out (a Slack message, a Jira
+#: comment...).  Matched on the part after the last ``__``, so any server name works.
+POST_TOOLS = frozenset({
+    "slack_send_message", "slack_schedule_message",
+    "addOrEditJiraIssueComment", "addCommentToJiraIssue", "createJiraIssue",
+    "createConfluenceContent", "updateConfluenceContent",
+    "createConfluenceFooterComment", "createConfluenceInlineComment",
+})
+#: What the chat list shows for each chat (see :meth:`_Chat.status`).
+CHAT_STATUSES = ("working", "ask", "reply", "posted", "failed", "idle")
+#: How a finished reply ended, kept with the chat.
+OUTCOMES = frozenset({"replied", "posted", "failed", "denied", "stopped"})
+
+
+def is_post_tool(name: Any) -> bool:
+    """Whether a tool call that worked means something was posted for the user."""
+    return isinstance(name, str) and name.startswith("mcp__") and name.rsplit("__", 1)[-1] in POST_TOOLS
+
+
 #: Tools that change a file; an Allow rule for one is an ``Edit(path)`` rule.
 EDIT_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit"})
 #: Tools that run a command line.
@@ -816,6 +835,10 @@ class Translator:
         self._message_id: str | None = None
         self._streamed: set[str] = set()
         self._tools: set[str] = set()
+        #: tool_use_ids of the calls that post (see :func:`is_post_tool`).
+        self._post_calls: set[str] = set()
+        #: A Slack message, Jira comment... went out in this turn.
+        self.posted = False
         self.finished = False
         #: Tool calls a PreToolUse hook refused in this reply (no "Allow" card for them).
         self.hook_blocked: set[str] = set()
@@ -824,6 +847,7 @@ class Translator:
         """A new reply in the same process: its ``result`` is still to come."""
         self.finished = False
         self.hook_blocked = set()
+        self.posted = False
 
     def feed(self, obj: Any) -> list[dict[str, Any]]:
         if not isinstance(obj, dict):
@@ -883,6 +907,8 @@ class Translator:
                 tool_id, name = block.get("id"), block.get("name")
                 if isinstance(tool_id, str) and isinstance(name, str) and tool_id not in self._tools:
                     self._tools.add(tool_id)
+                    if is_post_tool(name):
+                        self._post_calls.add(tool_id)
                     out.append({
                         "kind": "tool", "id": tool_id, "name": name[:60],
                         "summary": summarize_tool(name, block.get("input")),
@@ -897,6 +923,9 @@ class Translator:
             if (isinstance(block, dict) and block.get("type") == "tool_result" and block.get("is_error") is True
                     and isinstance(block.get("tool_use_id"), str) and is_hook_block(block.get("content"))):
                 self.hook_blocked.add(block["tool_use_id"])
+            if (isinstance(block, dict) and block.get("type") == "tool_result"
+                    and block.get("tool_use_id") in self._post_calls and block.get("is_error") is not True):
+                self.posted = True
         return [
             {
                 "kind": "tool_result", "id": block.get("tool_use_id"),
@@ -1074,7 +1103,7 @@ class _Project:
 class _Chat:
     def __init__(
         self, chat_id: str, title: str, session_id: str | None = None, updated: str = "",
-        project: str | None = None,
+        project: str | None = None, outcome: str | None = None, unseen: bool = False,
     ) -> None:
         self.id = chat_id
         self.title = title
@@ -1082,6 +1111,10 @@ class _Chat:
         self.updated = updated or _now()
         #: The project this chat belongs to, or None.
         self.project = project
+        #: How the last reply ended (one of :data:`OUTCOMES`), or None.
+        self.outcome = outcome
+        #: The last reply ended and the user has not opened the chat since.
+        self.unseen = unseen
         #: Rules the user allowed in this chat; memory only.
         self.allowed: set[str] = set()
         #: tool_use_id -> the denial Claude Code reported at the last turn's end.
@@ -1102,10 +1135,34 @@ class _Chat:
         #: tool_use_ids the user refused in the pop-up: no card for them at the end.
         self.refused: set[str] = set()
 
+    def status(self, agents: int = 0) -> str:
+        """What the chat list shows.
+
+        ``working``: replying, or agents still run after the reply.  ``ask``: a
+        pop-up (the reply's or an agent's) or an Allow card waits for the user.
+        ``reply``: a reply ended and the chat was not opened since.  ``posted``:
+        the last reply posted (Slack, Jira...).  ``failed``: the last reply
+        ended with an error.  ``idle``: nothing to do.
+        """
+        if self.asks:
+            return "ask"
+        if self.turn is not None:
+            return "working"
+        if self.outcome == "failed":
+            return "failed"
+        if self.outcome == "denied":
+            return "ask"
+        if agents:
+            return "working"  # Claude Code replies again when they finish
+        if self.outcome == "posted":
+            return "posted"
+        return "reply" if self.unseen else "idle"
+
     def public(self) -> dict[str, Any]:
         live = self.live
+        agents = live.running_tasks() if live is not None else 0
         return {"id": self.id, "title": self.title, "updated": self.updated, "running": self.turn is not None,
-                "project": self.project, "agents": live.running_tasks() if live is not None else 0}
+                "project": self.project, "agents": agents, "status": self.status(agents)}
 
 
 class _Turn:
@@ -1546,7 +1603,11 @@ class ClaudeManager:
             updated = item.get("updated") if isinstance(item.get("updated"), str) else ""
             project = item.get("project")
             project = project if isinstance(project, str) and CHAT_ID_RE.match(project) else None
-            chats[chat_id] = _Chat(chat_id, clean_title(title) or "Chat", session, updated[:40], project)
+            outcome = item.get("outcome") if item.get("outcome") in OUTCOMES else None
+            if outcome == "denied":
+                outcome = "replied"  # its Allow cards were in memory only
+            chats[chat_id] = _Chat(chat_id, clean_title(title) or "Chat", session, updated[:40], project,
+                                   outcome, item.get("unseen") is True)
         with self._lock:
             self._chats = chats
             self._drop_orphans()
@@ -1557,7 +1618,9 @@ class ClaudeManager:
         kept.sort(key=lambda c: c.updated, reverse=True)
         return [
             {"id": c.id, "session": c.session_id, "title": c.title, "updated": c.updated,
-             **({"project": c.project} if c.project else {})}
+             **({"project": c.project} if c.project else {}),
+             **({"outcome": c.outcome} if c.outcome else {}),
+             **({"unseen": True} if c.unseen else {})}
             for c in kept[:MAX_CHATS_KEPT]
         ]
 
@@ -1890,6 +1953,18 @@ class ClaudeManager:
                     "summary": summarize_tool(name, item.get("tool_input")),
                     "exact": allow_rule(item, "exact", self.encrypted_dir) is not None,
                 })
+            if event.get("stopped"):
+                chat.outcome = "stopped"
+            elif not event.get("ok"):
+                chat.outcome = "failed"
+            elif cards:
+                chat.outcome = "denied"
+            elif turn.translator.posted:
+                chat.outcome = "posted"
+            else:
+                chat.outcome = "replied"
+            # The user stopped it, so they know; anything else waits to be opened.
+            chat.unseen = chat.outcome != "stopped"
             gone = chat.session_id is None
             if gone:
                 self._chats.pop(chat.id, None)  # it never got going: the page keeps its draft
@@ -2183,6 +2258,16 @@ class ClaudeManager:
         except OSError:
             pass
         self._changed()
+
+    def seen(self, chat_id: Any) -> bool:
+        """The user opened the chat after its reply ended; True when that changed anything."""
+        chat = self._chat(chat_id)
+        with self._lock:
+            if chat.turn is not None or not chat.unseen:
+                return False
+            chat.unseen = False
+        self._changed()
+        return True
 
     def history(self, chat_id: Any, cwd: Path) -> list[dict[str, Any]]:
         chat = self._chat(chat_id)

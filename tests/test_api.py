@@ -631,6 +631,7 @@ BRIDGE_SURFACE = [
     "claude_always_remove",
     "claude_history",
     "claude_forget",
+    "claude_seen",
     "claude_project_save",
     "claude_project_delete",
     "claude_set_choice",
