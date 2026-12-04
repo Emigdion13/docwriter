@@ -476,7 +476,11 @@ function mockClaudeReply(chatId, text, retry = false) {
   const wantsWrite = !retry && /write/i.test(text);
   if (wantsWrite) mockClaude.denied.set(chatId, true);
   // Like Python, the chat stops "running" just before the page hears "done".
-  setTimeout(() => { if (chat) chat.running = false; }, t + 40);
+  setTimeout(() => {
+    if (!chat) return;
+    chat.running = false;
+    chat.status = wantsWrite ? 'ask' : (!retry && /\b(post|slack|jira)\b/i.test(text) ? 'posted' : 'reply');
+  }, t + 40);
   say('done', {
     ok: true, error: null, gone: false, cost: 0.01, ms: t,
     denials: wantsWrite
@@ -1138,6 +1142,7 @@ export const bridge = {
       mockClaude.chats.unshift(chat);
     }
     chat.running = true;
+    chat.status = 'working';
     chat.updated = new Date().toISOString();
     mockClaudeReply(chat.id, String(text));
     return { ok: true, chat: { ...chat } };
@@ -1204,6 +1209,7 @@ export const bridge = {
     const chat = mockClaude.chats.find(c => c.id === chat_id);
     if (!chat) return { error: 'not_found', message: 'That chat is not in the list any more.' };
     chat.running = true;
+    chat.status = 'working';
     mockClaudeReply(chat.id, '', true);
     return { ok: true, chat: { ...chat } };
   },
@@ -1264,6 +1270,17 @@ export const bridge = {
     mockClaude.projects = mockClaude.projects.filter(p => p.id !== project_id);
     for (const c of mockClaude.chats) if (c.project === project_id) c.project = null;
     return { ok: true, projects: mockClaudeProjects(), chats: mockClaudePublic() };
+  },
+
+  /** The chat was opened after its reply ended: it stops waiting for the user. */
+  async claude_seen(chat_id) {
+    const api = await waitForBridge();
+    if (api?.claude_seen) return await api.claude_seen(chat_id);
+    const chat = mockClaude.chats.find(c => c.id === chat_id);
+    if (!chat) return { error: 'not_found', message: 'That chat is not in the list any more.' };
+    const changed = chat.status === 'reply';
+    if (changed) chat.status = 'idle';
+    return { ok: true, changed, chats: mockClaudePublic() };
   },
 
   async claude_forget(chat_id) {

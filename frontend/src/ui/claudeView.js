@@ -134,6 +134,7 @@ export function createClaudeView({ onStateChanged, notify, onOpenFile }) {
   let threadSeq = 0;
   const early = new Map();
   let replaying = false; // history is being drawn: repaint once at the end
+  const seenSending = new Set(); // chat ids whose claude_seen call is on its way
 
   const byChat = (id) => (id ? threads.find(t => t.id === id) : undefined);
   const projectOf = (id) => (id ? info.projects.find(p => p.id === id) : undefined);
@@ -190,6 +191,7 @@ export function createClaudeView({ onStateChanged, notify, onOpenFile }) {
     paintChoice();
     updateJump();
     onStateChanged?.(publicState());
+    markSeen();
   }
 
   /* Whether PHI may go in AI-Notes: Python checks Vertex and AI-Notes
@@ -911,8 +913,9 @@ export function createClaudeView({ onStateChanged, notify, onOpenFile }) {
   events.on('claude_event', (ev) => {
     if (!ev?.chat) return;
     // Pop-ups are app-wide: shown even before the chat's thread exists.
-    if (ev.kind === 'permission') { enqueueAsk(ev); return; }
-    if (ev.kind === 'permission_done') { dropAsks(ev.ids); return; }
+    // ...and the chat list shows the chat as waiting for the user meanwhile.
+    if (ev.kind === 'permission') { enqueueAsk(ev); refreshChats(); return; }
+    if (ev.kind === 'permission_done') { dropAsks(ev.ids); refreshChats(); return; }
     if (ev.kind === 'done') dropAsks(ev.asks_gone);
     const thread = byChat(ev.chat);
     if (!thread) {
@@ -920,12 +923,30 @@ export function createClaudeView({ onStateChanged, notify, onOpenFile }) {
       const kept = early.get(ev.chat) || [];
       if (kept.length < EARLY_LIMIT) kept.push(ev);
       early.set(ev.chat, kept);
+      // A chat not open in this page (it was reloaded) still gets its new status.
+      if (ev.kind === 'done') refreshChats();
       return;
     }
     handle(thread, ev);
   });
 
   // ---------------------------------------------------------------- chats
+  /* A new reply stops waiting for the user once they look at it: its chat is
+     open, the Claude space is showing and the window has focus. */
+  function markSeen() {
+    const id = active?.id;
+    if (!id || !visible || active.running || !document.hasFocus() || seenSending.has(id)) return;
+    if (info.chats.find(c => c.id === id)?.status !== 'reply') return;
+    seenSending.add(id);
+    bridge.claude_seen(id).then((res) => {
+      seenSending.delete(id);
+      if (res?.error || !res?.chats) return;
+      info.chats = res.chats;
+      paint();
+    });
+  }
+  window.addEventListener('focus', () => markSeen());
+
   async function refreshChats() {
     const res = await bridge.claude_state();
     if (res?.error) return;

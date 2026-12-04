@@ -109,19 +109,46 @@
   border-color: color-mix(in srgb, var(--accent) 35%, transparent);
 }
 
+/* Status (claudeList.js STATUS): the icon and the dot take the status colour.
+   Working pulses; amber needs you; green posted; red failed; idle is grey. */
+.cl-row .cl-open {
+  --st: var(--muted);
+}
+
+.cl-row .cl-open.st-working { --st: var(--accent); }
+.cl-row .cl-open.st-ask,
+.cl-row .cl-open.st-reply { --st: var(--warning); }
+.cl-row .cl-open.st-posted { --st: var(--success); }
+.cl-row .cl-open.st-failed { --st: var(--danger); }
+
+.cl-row .cl-open .ic {
+  color: var(--st);
+  background: color-mix(in srgb, var(--st) 14%, transparent);
+  transition: color .2s, background-color .2s;
+}
+
+.cl-row .cl-open:not(.st-idle):not(.st-working) .sub {
+  color: color-mix(in srgb, var(--st) 75%, var(--faint));
+}
+
 .cl-dot {
   display: none;
+  flex-shrink: 0;
   width: 7px;
   height: 7px;
   margin-left: auto;
   border-radius: 50%;
-  background: var(--accent);
-  box-shadow: 0 0 8px var(--accent);
-  animation: cl-pulse 1.1s ease-in-out infinite;
+  background: var(--st, var(--accent));
+  box-shadow: 0 0 8px var(--st, var(--accent));
 }
 
-.cl-open.is-running .cl-dot {
+.cl-open:not(.st-idle) .cl-dot {
   display: block;
+}
+
+.cl-open.st-working .cl-dot,
+.cl-open.st-working .ic {
+  animation: cl-pulse 1.1s ease-in-out infinite;
 }
 
 @keyframes cl-pulse {
@@ -748,6 +775,7 @@ pre:hover > .cl-copy,
 
 @media (prefers-reduced-motion: reduce) {
   .cl-dot,
+  .cl-open.st-working .ic,
   .cl-tool.running .cl-tool-ic {
     animation: none;
   }
@@ -839,8 +867,10 @@ pre:hover > .cl-copy,
   height: 22px;
 }
 
-.cl-proj-ic {
+.cl-proj-ic,
+.cl-row .cl-open.st-idle .cl-proj-ic {
   color: var(--claude);
+  background: color-mix(in srgb, var(--claude) 12%, transparent);
 }
 
 .cl-proj-row .cl-proj-edit {
