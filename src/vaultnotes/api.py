@@ -2788,7 +2788,7 @@ class Api:
         except OSError:
             encrypted = False
         if vertex and encrypted:
-            reason = f"Vertex (project {VERTEX_PROJECT}) and AI-Notes is encrypted: PHI may go in AI-Notes"
+            reason = f"Vertex (project {VERTEX_PROJECT}) and AI-Notes is encrypted: PHI may go in AI-Notes, Jira and private Slack"
         elif not vertex:
             reason = f"Not a Vertex session (needs CLAUDE_CODE_USE_VERTEX=1, project {VERTEX_PROJECT}): no PHI"
         else:
