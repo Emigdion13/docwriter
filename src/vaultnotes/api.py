@@ -61,7 +61,7 @@ from vaultnotes.links import LinkIndex, count_links, rename_links
 from vaultnotes.models import Note
 from vaultnotes.claude_chat import ClaudeError, ClaudeManager
 from vaultnotes.mcp_server import McpServer
-from vaultnotes.text_editor import TEXT_FILE_TYPES, EditorError, EditorFiles
+from vaultnotes.text_editor import TEXT_FILE_TYPES, ChatFileLinks, EditorError, EditorFiles
 from vaultnotes.render import render_markdown, render_preview, toggle_task
 from vaultnotes.tags import (
     MAX_TAGS_PER_NOTE,
@@ -314,6 +314,8 @@ class Api:
 
         #: The Editor space's open files, by opaque id; unsaved text stays in the page.
         self.editor_files = EditorFiles()
+        #: File paths shown in Claude's replies, by the opaque token their link carries.
+        self.chat_files = ChatFileLinks()
 
         #: The SQL space.  ``sql.db`` (saved connections) sits in
         #: ``%LOCALAPPDATA%\\VaultNotes``, never in the notes folder; passwords
@@ -1561,8 +1563,10 @@ class Api:
 
         A reply is not a note, so ``[[Title]]`` stays plain text and nothing
         from a vault can be pulled in by what a reply says (security rule 11).
+        A path to an existing file (in inline code or a link) becomes a link
+        that opens it in the Editor, outside the folders the Editor refuses.
         """
-        return render_markdown(self._body_text(body))
+        return self.chat_files.linkify(render_markdown(self._body_text(body)), self._editor_blocked())
 
     @bridge_method
     def toggle_task(self, space_id: str, body: str, index: int) -> dict[str, Any]:
@@ -2878,7 +2882,8 @@ class Api:
         """Answer a permission pop-up while Claude waits.
 
         ``once`` allows this use, ``always`` also saves its exact rule for every
-        later chat, ``chat`` allows the tool for the rest of this chat, ``deny``
+        later chat, ``wide`` saves a folder or command-prefix rule for every later
+        chat, ``chat`` allows the tool for the rest of this chat, ``deny``
         refuses (``note`` is passed on to Claude).
         """
         self._require_claude()
@@ -3020,6 +3025,14 @@ class Api:
         if not files and not failed:
             return _error("cancelled", "No file was opened.")
         return {"ok": True, "files": files, "failed": failed}
+
+    @bridge_method
+    def editor_open_chat_file(self, token: str) -> dict[str, Any]:
+        """Open a file linked in a Claude reply.  The page sends the link's token, never a path."""
+        path = self.chat_files.path(token)
+        if path is None:
+            return _error("not_found", "That link is out of date. Ask Claude for the path again.")
+        return {"ok": True, "files": [self.editor_files.open(path, self._editor_blocked())], "failed": []}
 
     @bridge_method
     def editor_save(self, file_id: str, text: str, eol: str, encoding: str) -> dict[str, Any]:

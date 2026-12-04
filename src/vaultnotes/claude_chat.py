@@ -16,7 +16,9 @@ write or a command it does not already trust needs the user's OK.  Each turn
 registers :mod:`vaultnotes.claude_permit` as Claude Code's permission-prompt
 tool, so Claude *waits* while the page shows a pop-up (``permission``): Allow
 once, Always allow (an exact rule kept in settings.json and passed to every
-later turn), Allow the tool for this chat (memory only), or Deny.  Questions
+later turn), Always allow a folder or command prefix (kept in settings.json and
+matched only by VaultNotes, see :func:`wide_rule`), Allow the tool for this
+chat (memory only), or Deny.  Questions
 an existing rule already answers, and anything that names the Encrypted vault,
 are answered without a pop-up.  A question nobody answers in time is refused
 and comes back at the end of the turn as a card, as before: Allow there adds a
@@ -482,6 +484,206 @@ def always_rule(request: dict[str, Any], encrypted_dir: Path | str | None = None
         if OUTWARD_MCP_RE.search(name.rsplit("__", 1)[-1]):
             return None
     return rule
+
+
+# ----------------------------------------------------------------------
+# "Always allow" for a folder or a command prefix (wide rules)
+# ----------------------------------------------------------------------
+# An exact rule only ever matches that one file or that one command line, so
+# the list filled up with rules that never matched again.  A wide rule covers a
+# folder (``Edit(<folder>/**)``) or a command prefix (``Bash(git diff:*)``).
+# Only VaultNotes matches wide rules (``wide_covers``, from the permission
+# pop-up path); they are never passed to Claude Code, so the checks below,
+# and the Encrypted-vault refusal before them, always apply.
+
+#: Characters that join, redirect, substitute or group commands.  A command
+#: holding one is never offered a prefix rule, nor matched by one.
+COMPOUND_CHARS = frozenset("&|;<>`$(){}\n\r")
+#: A program name as it may start a prefix rule: no path, no extension.
+PROGRAM_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,40}$")
+#: A subcommand word: letters and hyphens only (no hash, id, path or option).
+SUBCOMMAND_RE = re.compile(r"^[a-z][a-z-]{0,40}$")
+#: Programs whose next words name what they do, and how many to keep.
+SUBCOMMAND_DEPTH = {
+    "git": 1, "gh": 2, "az": 4, "npm": 2, "pnpm": 2, "yarn": 2, "dotnet": 1, "kubectl": 1,
+    "pip": 1, "uv": 1, "cargo": 1, "go": 1, "terraform": 1, "func": 1, "winget": 1, "sdm": 1,
+}
+#: Programs never offered a prefix rule: they run any code, delete or move
+#: files, change the system, or reach other machines.
+WIDE_REFUSED_PROGRAMS = frozenset({
+    "rm", "rmdir", "del", "erase", "rd", "mv", "move", "cp", "copy", "sudo", "su", "runas",
+    "bash", "sh", "zsh", "fish", "cmd", "powershell", "pwsh", "wsl", "python", "python3", "py",
+    "pythonw", "node", "deno", "bun", "npx", "pnpx", "bunx", "java", "perl", "ruby", "php",
+    "eval", "exec", "source", "env", "xargs", "nohup", "start", "find", "sed", "awk", "tee",
+    "truncate", "shred", "dd", "chmod", "chown", "icacls", "takeown", "attrib", "setx",
+    "curl", "wget", "ssh", "scp", "sftp", "rsync", "ftp", "nc", "ncat", "telnet", "docker",
+    "reg", "regedit", "schtasks", "net", "netsh", "taskkill", "kill", "format", "diskpart",
+    "msiexec", "certutil", "bitsadmin", "mshta", "rundll32", "regsvr32", "wmic",
+    "invoke-expression", "iex", "invoke-command", "icm", "start-process", "saps",
+    "remove-item", "ri", "set-content", "sc", "add-content", "ac", "out-file", "new-item", "ni",
+    "copy-item", "cpi", "move-item", "mi", "rename-item", "rni", "invoke-webrequest", "iwr",
+    "invoke-restmethod", "irm", "set-executionpolicy", "stop-process", "spps",
+})
+#: Subcommands that push, post, delete, undo work or change config: no prefix rule.
+WIDE_REFUSED_WORDS = frozenset({
+    "push", "reset", "clean", "rm", "rebase", "restore", "checkout", "switch", "config",
+    "filter-branch", "gc", "prune", "update-ref", "stash", "branch", "tag", "remote", "worktree",
+    "submodule", "am", "cherry-pick", "revert", "send", "post", "create", "edit", "update",
+    "delete", "remove", "transition", "comment", "write", "upload", "add", "publish", "execute",
+    "merge", "deploy", "invoke", "apply", "destroy", "exec", "set", "api", "uninstall", "install",
+    "login", "logout",
+})
+#: Folder names a folder rule may never be for, or reach into.
+WIDE_REFUSED_SEGMENTS = frozenset({".claude", ".git", ".ssh", ".gnupg", ".aws", ".azure", ".kube"})
+
+
+def _home() -> Path:
+    return Path.home()
+
+
+def _simple_words(command: Any) -> list[str] | None:
+    """The words of a one-command line, or None for anything joined, redirected or substituted."""
+    if not isinstance(command, str) or any(ch in COMPOUND_CHARS for ch in command):
+        return None
+    words = command.split()
+    return words or None
+
+
+def command_prefix(command: Any) -> list[str] | None:
+    """The words a prefix rule for ``command`` keeps (``["git", "diff"]``), or None."""
+    words = _simple_words(command)
+    if not words or not PROGRAM_RE.match(words[0]) or words[0].casefold() in WIDE_REFUSED_PROGRAMS:
+        return None
+    prefix = [words[0]]
+    for word in words[1:1 + SUBCOMMAND_DEPTH.get(words[0].casefold(), 0)]:
+        if not SUBCOMMAND_RE.match(word):
+            break
+        prefix.append(word)
+    if any(word.casefold() in WIDE_REFUSED_WORDS for word in prefix[1:]):
+        return None
+    return prefix
+
+
+def _clean_absolute(path: Any) -> PurePath | None:
+    """``path`` when it is absolute and has no ``.``/``..`` parts, else None."""
+    if not isinstance(path, str) or not path.strip() or any(ch in path for ch in "()*?[]\n\r"):
+        return None
+    pure = PurePath(path)
+    if not pure.is_absolute() or any(part in (".", "..") for part in pure.parts):
+        return None
+    return pure
+
+
+def _inside(child: str, parent: str) -> bool:
+    """Whether posix path ``child`` is ``parent`` or below it (case-insensitive)."""
+    child, parent = child.casefold().rstrip("/"), parent.casefold().rstrip("/")
+    return child == parent or child.startswith(parent + "/")
+
+
+def folder_ok(folder: Any, encrypted_dir: Path | str | None = None, home: Path | None = None) -> bool:
+    """Whether a folder rule may cover ``folder`` (a posix path string)."""
+    pure = _clean_absolute(folder)
+    if pure is None or len(pure.parts) < 3:
+        return False  # a drive root or a folder right below it
+    if any(part.casefold() in WIDE_REFUSED_SEGMENTS for part in pure.parts):
+        return False
+    posix = pure.as_posix()
+    home_posix = (home or _home()).as_posix()
+    if _inside(home_posix, posix):
+        return False  # the home folder or one of its parents
+    appdata = home_posix + "/AppData"
+    if _inside(posix, appdata) and not _inside(posix, appdata + "/Local/Temp"):
+        return False  # app settings and keys live here (VaultNotes' own included)
+    if encrypted_dir is not None:
+        vault = Path(encrypted_dir).as_posix()
+        if _inside(posix, vault) or _inside(vault, posix):
+            return False
+    return True
+
+
+def _repo_or_parent(path: PurePath, home: Path) -> Path:
+    """The git repo holding ``path``, else the folder it is in."""
+    parent = Path(path).parent
+    for folder in (parent, *parent.parents):
+        if _inside(home.as_posix(), folder.as_posix()):
+            break  # never look at or above the home folder
+        if (folder / ".git").exists():
+            return folder
+    return parent
+
+
+def wide_rule(
+    request: dict[str, Any], encrypted_dir: Path | str | None = None, home: Path | None = None,
+) -> tuple[str, str] | None:
+    """``(rule, label)`` for "Always allow" a folder or a command prefix, or None.
+
+    Built from what Claude Code asked, never from anything the page sent.
+    """
+    name, data = request.get("tool_name"), request.get("input")
+    if not isinstance(name, str) or not isinstance(data, dict):
+        return None
+    home = home or _home()
+    if name in EDIT_TOOLS:
+        path = _clean_absolute(data.get("file_path") or data.get("notebook_path"))
+        if path is None:
+            return None
+        folder = _repo_or_parent(path, home).as_posix()
+        if not folder_ok(folder, encrypted_dir, home):
+            return None
+        return f"Edit({folder}/**)", f"Always allow edits in {folder}"
+    if name in SHELL_TOOLS:
+        prefix = command_prefix(data.get("command"))
+        if prefix is None:
+            return None
+        text = " ".join(prefix)
+        rule = f"{name}({text}:*)"
+        return (rule, f"Always allow {text} …") if len(rule) <= MAX_RULE_LENGTH else None
+    return None
+
+
+def is_wide_rule(rule: str) -> bool:
+    """Whether a saved rule is a folder or prefix rule (VaultNotes matches those itself)."""
+    if rule.startswith("Edit(") and rule.endswith("/**)"):
+        return True
+    return rule.startswith(tuple(f"{tool}(" for tool in SHELL_TOOLS)) and rule.endswith(":*)")
+
+
+def wide_covers(
+    rules: Iterable[str], request: dict[str, Any], encrypted_dir: Path | str | None = None,
+    home: Path | None = None,
+) -> bool:
+    """Whether a folder or prefix rule in ``rules`` allows this request.
+
+    Each rule is checked again here (a hand-edited settings.json must not
+    widen anything), and so is the request itself.
+    """
+    name, data = request.get("tool_name"), request.get("input")
+    if not isinstance(name, str) or not isinstance(data, dict):
+        return False
+    home = home or _home()
+    wide = [rule for rule in rules if is_wide_rule(rule)]
+    if name in EDIT_TOOLS:
+        path = _clean_absolute(data.get("file_path") or data.get("notebook_path"))
+        if path is None or any(part.casefold() in WIDE_REFUSED_SEGMENTS for part in path.parts):
+            return False
+        posix = path.as_posix()
+        for rule in wide:
+            folder = rule[len("Edit("):-len("/**)")] if rule.startswith("Edit(") else None
+            if folder and folder_ok(folder, encrypted_dir, home) and _inside(posix, folder) \
+                    and folder_ok(Path(path).parent.as_posix(), encrypted_dir, home):
+                return True
+        return False
+    if name in SHELL_TOOLS:
+        words = _simple_words(data.get("command"))
+        if not words:
+            return False
+        for rule in wide:
+            if not rule.startswith(f"{name}("):
+                continue
+            prefix = rule[len(name) + 1:-len(":*)")].split()
+            if prefix and words[:len(prefix)] == prefix and command_prefix(" ".join(prefix)) == prefix:
+                return True
+    return False
 
 
 def _strings(value: Any, depth: int = 0) -> Iterable[str]:
@@ -1140,7 +1342,9 @@ class ClaudeManager:
             except OSError:
                 permit_folder = None  # no pop-up this turn: refusals come back as cards
             args = dict(
-                session_id=chat.session_id, allowed=chat.allowed | self.always,
+                # Folder and prefix rules stay here: only _auto_answer matches them.
+                session_id=chat.session_id,
+                allowed=chat.allowed | {rule for rule in self.always if not is_wide_rule(rule)},
                 denied=deny_rules(encrypted_dir),
                 prompt=self._prompt(chat, notes_root, encrypted_dir, phi_notes),
                 model=self.model, effort=self.effort, queue_folder=self._queue_folder(chat),
@@ -1241,6 +1445,8 @@ class ClaudeManager:
         rules = chat.allowed | self.always
         if name in rules or request_rule(request, "exact", self.encrypted_dir) in rules:
             return True, ""
+        if wide_covers(rules, request, self.encrypted_dir):
+            return True, ""
         return None
 
     def _check_asks(self, chat: _Chat) -> None:
@@ -1278,6 +1484,7 @@ class ClaudeManager:
             "chat": chat.id, "kind": "permission", "id": ask_id, "tool": name, "title": chat.title,
             "summary": summarize_tool(name, request.get("input")),
             "always": always_rule(request, self.encrypted_dir) is not None,
+            "wide": (wide_rule(request, self.encrypted_dir) or (None, None))[1],
             "chat_rule": request_rule(request, "tool", self.encrypted_dir) is not None,
             "timeout": int(self.permit_timeout),
         }
@@ -1289,11 +1496,13 @@ class ClaudeManager:
                     for chat in self._chats.values() for ask_id, request in chat.asks.items()]
 
     def answer_permission(self, chat_id: Any, ask_id: Any, choice: Any, note: Any = None) -> dict[str, Any]:
-        """The user's answer in the pop-up: ``once``, ``always``, ``chat`` or ``deny``.
+        """The user's answer in the pop-up: ``once``, ``always``, ``wide``, ``chat`` or ``deny``.
+
+        ``wide`` saves a folder or command-prefix rule (:func:`wide_rule`).
 
         Returns ``always_changed`` when a rule was saved, so the Api writes settings.json.
         """
-        if choice not in ("once", "always", "chat", "deny"):
+        if choice not in ("once", "always", "wide", "chat", "deny"):
             raise ClaudeError("invalid_input", "Pick an answer.")
         if note is not None and (not isinstance(note, str) or len(note) > 2000):
             raise ClaudeError("invalid_input", "That note is too long.")
@@ -1307,6 +1516,14 @@ class ClaudeManager:
                 rule = always_rule(request, self.encrypted_dir)
                 if rule is None:
                     raise ClaudeError("not_allowed", "That cannot be allowed for good. Allow it once instead.")
+                if rule not in self.always and len(self.always) >= MAX_ALWAYS_RULES:
+                    raise ClaudeError("too_many", "Too many saved rules. Remove some first.")
+            elif choice == "wide":
+                wide = wide_rule(request, self.encrypted_dir)
+                if wide is None:
+                    raise ClaudeError("not_allowed", "That cannot be allowed for a whole folder or command. "
+                                                     "Allow it once instead.")
+                rule = wide[0]
                 if rule not in self.always and len(self.always) >= MAX_ALWAYS_RULES:
                     raise ClaudeError("too_many", "Too many saved rules. Remove some first.")
             elif choice == "chat":
@@ -1323,8 +1540,8 @@ class ClaudeManager:
             chat.asks.pop(ask_id, None)
             if not claude_permit.answer(self._permit_folder(chat), ask_id, allowed, message):
                 raise ClaudeError("not_found", "That question is not waiting any more.")
-            always_changed = choice == "always" and rule not in self.always
-            if choice == "always":
+            always_changed = choice in ("always", "wide") and rule not in self.always
+            if choice in ("always", "wide"):
                 self.always.add(rule)
             elif choice == "chat":
                 chat.allowed.add(rule)

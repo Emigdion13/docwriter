@@ -2737,7 +2737,8 @@ async function init() {
       claudeList.render(c);
       setToolEntry('claude', { sub: claudeEntrySub(c) });
     },
-    notify: (message) => toast(message, { icon: 'sparkle' })
+    notify: (message) => toast(message, { icon: 'sparkle' }),
+    onOpenFile: async (token) => { await enterTextMode(); await textEditor.openChatFile(token); }
   });
   document.getElementById('workspace')?.appendChild(claudeView.element);
   await claudeView.refresh();

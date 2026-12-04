@@ -22,7 +22,7 @@ const SANITIZE = {
     'tbody', 'tr', 'th', 'td', 'ul', 'ol', 'li', 'a', 'strong', 'em',
     'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'hr'
   ],
-  ADD_ATTR: ['class', 'href', 'title']
+  ADD_ATTR: ['class', 'href', 'title', 'data-file']
 };
 
 // How long text is gathered before the Markdown is drawn again.
@@ -40,7 +40,7 @@ const STARTERS = [
   { label: 'Write an AI-Notes note…', text: 'Write a note in AI-Notes about ' }
 ];
 
-export function createClaudeView({ onStateChanged, notify }) {
+export function createClaudeView({ onStateChanged, notify, onOpenFile }) {
   const root = document.createElement('div');
   root.className = 'ws-claude';
   root.innerHTML = `
@@ -348,6 +348,11 @@ export function createClaudeView({ onStateChanged, notify }) {
     const link = e.target.closest('.cl-md a[href]');
     if (link) {
       e.preventDefault();
+      const file = link.dataset.file;
+      if (file) {
+        onOpenFile?.(file);
+        return;
+      }
       const href = link.getAttribute('href') || '';
       if (/^(https?:|mailto:)/i.test(href)) bridge.open_external(href);
     }
@@ -745,7 +750,9 @@ export function createClaudeView({ onStateChanged, notify }) {
     setTimeout(showNextAsk, 120);
   }
 
-  const ASK_LABELS = { once: 'Allowed once', always: 'Always allowed', chat: 'Allowed for this chat', deny: 'Denied' };
+  const ASK_LABELS = {
+    once: 'Allowed once', always: 'Always allowed', wide: 'Always allowed', chat: 'Allowed for this chat', deny: 'Denied',
+  };
 
   function showNextAsk() {
     if (askShown || !askQueue.length) return;
@@ -768,6 +775,7 @@ export function createClaudeView({ onStateChanged, notify }) {
           <button class="btn danger" type="button" data-a="deny">Deny</button>
           <button class="btn" type="button" data-a="chat"></button>
           <button class="btn" type="button" data-a="always">Always allow</button>
+          <button class="btn cl-ask-wide" type="button" data-a="wide"></button>
           <button class="btn primary" type="button" data-a="once">Allow once</button>
         </div>
       </div>
@@ -784,6 +792,13 @@ export function createClaudeView({ onStateChanged, notify }) {
     alwaysBtn.title = ev.always
       ? 'Never ask again for exactly this, in any chat (you can remove it with the shield button)'
       : 'This cannot be allowed for good: it acts outside this PC or cannot be matched exactly.';
+    // A folder or command prefix, worked out by Python ("Always allow edits in C:/repo").
+    const wideBtn = overlay.querySelector('[data-a="wide"]');
+    wideBtn.textContent = ev.wide || '';
+    wideBtn.title = ev.wide
+      ? `${ev.wide}: never ask again for this, in any chat (you can remove it with the shield button)`
+      : '';
+    wideBtn.hidden = !ev.wide;
 
     const timerText = overlay.querySelector('.cl-ask-timer span');
     const tick = () => {

@@ -16,10 +16,14 @@ until the user saves it somewhere.
 
 from __future__ import annotations
 
+import html
 import os
+import re
 import secrets
 import tempfile
+from collections import OrderedDict
 from pathlib import Path
+from urllib.parse import unquote
 from typing import Any, Iterable
 
 #: Biggest file the editor opens.  CodeMirror copes with more, but the bridge
@@ -243,3 +247,72 @@ class EditorFiles:
             raise EditorError("invalid_input", "Pick a line ending: LF, CRLF or CR.")
         if len(text) > MAX_FILE_BYTES:
             raise EditorError("too_big", "That text is too big to save from here.")
+
+
+# ----------------------------------------------------------------------
+# File paths in Claude's replies
+# ----------------------------------------------------------------------
+#: An absolute Windows path, maybe as a file:/// URL, maybe ending in ":line".
+_CHAT_PATH = re.compile(r"^(?:file:/{2,3})?([A-Za-z]:[\\/][^<>\"|?*\r\n]*?)(?::\d+(?::\d+)?)?$")
+#: Inline code and links in rendered chat HTML.  A ``<pre>`` in front means a
+#: code block and an ``<a>`` means it is already a link: both are left alone.
+_CHAT_CODE = re.compile(r'(<pre[^>]*>(?:<span class="lang">[^<]*</span>)?|<a [^>]*>)?<code>([^<]+)</code>')
+_CHAT_LINK = re.compile(r'<a href="([^"]*)">(.*?)</a>', re.S)
+#: Most links remembered; the oldest is forgotten first.
+MAX_CHAT_LINKS = 2000
+
+
+class ChatFileLinks:
+    """Turns file paths in a rendered reply into Editor links with opaque tokens.
+
+    The page still never sends a path: it sends a token, and only a path that
+    appeared in a reply, exists, and is not refused ever gets one.
+    """
+
+    def __init__(self) -> None:
+        self._by_path: OrderedDict[Path, str] = OrderedDict()
+        self._by_token: dict[str, Path] = {}
+
+    def path(self, token: Any) -> Path | None:
+        return self._by_token.get(token) if isinstance(token, str) else None
+
+    def _token(self, raw: str, blocked: list[Path]) -> str | None:
+        match = _CHAT_PATH.match(unquote(html.unescape(raw)).strip())
+        if not match:
+            return None
+        try:
+            path = Path(match.group(1).rstrip(" .")).resolve()
+            if not path.is_file() or refused_reason(path, blocked):
+                return None
+        except (OSError, ValueError):
+            return None
+        token = self._by_path.get(path)
+        if token is None:
+            token = secrets.token_hex(12)
+            self._by_token[token] = path
+            if len(self._by_path) >= MAX_CHAT_LINKS:
+                _, old = self._by_path.popitem(last=False)
+                self._by_token.pop(old, None)
+        self._by_path[path] = token
+        self._by_path.move_to_end(path)
+        return token
+
+    def linkify(self, rendered: str, blocked: Iterable[Path]) -> str:
+        """``rendered`` with each existing file path in inline code or a link made clickable."""
+        blocked = list(blocked)
+
+        def code(m: re.Match[str]) -> str:
+            if m.group(1):
+                return m.group(0)
+            token = self._token(m.group(2), blocked)
+            if token is None:
+                return m.group(0)
+            return f'<a class="cl-file" href="#" data-file="{token}" title="Open in the Editor"><code>{m.group(2)}</code></a>'
+
+        def link(m: re.Match[str]) -> str:
+            token = self._token(m.group(1), blocked)
+            if token is None:
+                return m.group(0)
+            return f'<a class="cl-file" href="#" data-file="{token}" title="Open in the Editor">{m.group(2)}</a>'
+
+        return _CHAT_CODE.sub(code, _CHAT_LINK.sub(link, rendered))

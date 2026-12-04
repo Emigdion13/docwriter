@@ -157,3 +157,44 @@ def test_a_cancelled_dialog_says_so(tmp_path: Path) -> None:
     api = make_api(tmp_path)  # no window: the pickers return nothing
     assert api.editor_open()["error"] == "cancelled"
     assert api.editor_save_as(None, "text", "LF", "utf-8", "a.txt")["error"] == "cancelled"
+
+
+# ----------------------------------------------------------------------
+# File paths in Claude's replies
+# ----------------------------------------------------------------------
+def test_a_path_in_a_reply_opens_in_the_editor_by_token(tmp_path: Path) -> None:
+    api = make_api(tmp_path)
+    target = tmp_path / "out dir" / "report.md"
+    target.parent.mkdir()
+    target.write_text("# hi\n", encoding="utf-8")
+    html = api.render_chat(f"Saved to `{target}` and [here]({target.as_posix().replace(' ', '%20')}).")
+    assert html.count('class="cl-file"') == 2
+    assert str(target) not in html.split("<code>")[0]  # the path is only shown, never in an attribute
+    token = html.split('data-file="')[1].split('"')[0]
+    assert len(set(p.split('"')[0] for p in html.split('data-file="')[1:])) == 1  # one path, one token
+    opened = api.editor_open_chat_file(token)
+    assert opened["ok"] is True and opened["files"][0]["text"] == "# hi\n"
+    assert api.editor_open_chat_file("nope")["error"] == "not_found"
+    assert api.editor_open_chat_file(str(target))["error"] == "not_found"  # a path is not a token
+
+
+def test_a_path_with_a_line_number_still_links(tmp_path: Path) -> None:
+    api = make_api(tmp_path)
+    target = tmp_path / "a.py"
+    target.write_text("x = 1\n", encoding="utf-8")
+    assert 'class="cl-file"' in api.render_chat(f"See `{target}:12`.")
+
+
+def test_reply_paths_that_must_not_link(tmp_path: Path) -> None:
+    api = make_api(tmp_path)
+    secret = api.config.ai_dir / "note.md"
+    secret.parent.mkdir(parents=True, exist_ok=True)
+    secret.write_text("cipher", encoding="utf-8")
+    key = tmp_path / "k.vnkey"
+    key.write_text("key", encoding="utf-8")
+    real = tmp_path / "real.txt"
+    real.write_text("x", encoding="utf-8")
+    html = api.render_chat(
+        f"`{secret}` `{key}` `{tmp_path / 'missing.txt'}` `relative.txt` `{tmp_path}`\n\n```\n{real}\n```"
+    )
+    assert "cl-file" not in html

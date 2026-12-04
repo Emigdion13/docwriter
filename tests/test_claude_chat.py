@@ -30,12 +30,16 @@ from vaultnotes.claude_chat import (
     build_args,
     build_terminal_args,
     clean_title,
+    command_prefix,
     deny_rules,
+    folder_ok,
     history_path,
     names_folder,
     read_history,
     summarize_tool,
     terminal_command,
+    wide_covers,
+    wide_rule,
 )
 from vaultnotes.config import Config
 from vaultnotes.storage.ai_store import UnavailableAIStore
@@ -1142,6 +1146,179 @@ def test_a_question_pops_up_and_always_allow_saves_the_exact_rule(tmp_path: Path
     # Every later turn starts with it allowed, so Claude Code does not even ask.
     h.send(chat_id, "again")
     assert "Edit(C:/n/a.md)" in h.settings[1]["permissions"]["allow"]
+
+
+# ----------------------------------------------------------------------
+# "Always allow" a folder or a command prefix
+# ----------------------------------------------------------------------
+HOME = Path("C:/Users/me")
+
+
+@pytest.mark.parametrize(("command", "prefix"), [
+    ("git diff fd02ff94a 37d4c0185 -- a.tf", ["git", "diff"]),
+    ("git log --oneline -5", ["git", "log"]),
+    ("az repos pr show --id 27329 -o json", ["az", "repos", "pr", "show"]),
+    ("npm run build", ["npm", "run", "build"]),
+    ("ls -la Downloads/", ["ls"]),
+    ("tasklist /FI x", ["tasklist"]),
+])
+def test_a_simple_command_gets_a_program_and_subcommand_prefix(command: str, prefix: list[str]) -> None:
+    assert command_prefix(command) == prefix
+
+
+@pytest.mark.parametrize("command", [
+    "cd /c/repo && git status",          # joined
+    "git log | head",                    # piped
+    "git status; rm -rf x",
+    "echo hi > out.txt",                 # redirected
+    "git log $(rm x)",                   # substituted
+    "git log `rm x`",
+    "git log (Remove-Item x)",           # PowerShell runs a bracketed argument
+    "rm -rf build",                      # deletes
+    "python -c 'print(1)'",              # runs any code
+    "Remove-Item x",
+    "curl https://example.com",          # reaches out
+    "git push origin main",              # pushes
+    "git reset --hard",                  # undoes work
+    "gh pr create --fill",               # posts
+    "az devops invoke --http-method POST",
+    "./build.sh",                        # a path, not a program name
+    "C:/tools/x.exe run",
+    "",
+])
+def test_no_prefix_for_joined_dangerous_or_outward_commands(command: str) -> None:
+    assert command_prefix(command) is None
+
+
+def test_wide_rule_for_a_file_in_a_repo_is_the_repo(tmp_path: Path) -> None:
+    repo = tmp_path / "repos" / "app"
+    (repo / ".git").mkdir(parents=True)
+    (repo / "src" / "ui").mkdir(parents=True)
+    req = {"tool_name": "Edit", "input": {"file_path": (repo / "src" / "ui" / "a.js").as_posix()}}
+    rule, label = wide_rule(req, home=HOME)
+    assert rule == f"Edit({repo.as_posix()}/**)"
+    assert label == f"Always allow edits in {repo.as_posix()}"
+    loose = tmp_path / "scratch" / "t1"
+    loose.mkdir(parents=True)
+    req = {"tool_name": "Write", "input": {"file_path": (loose / "n.md").as_posix()}}
+    assert wide_rule(req, home=HOME)[0] == f"Edit({loose.as_posix()}/**)"
+
+
+def test_wide_rule_for_a_command_is_its_prefix() -> None:
+    req = {"tool_name": "Bash", "input": {"command": "git diff a1b2 c3d4"}}
+    assert wide_rule(req, home=HOME) == ("Bash(git diff:*)", "Always allow git diff …")
+    req = {"tool_name": "PowerShell", "input": {"command": "Get-ChildItem C:/x"}}
+    assert wide_rule(req, home=HOME) == ("PowerShell(Get-ChildItem:*)", "Always allow Get-ChildItem …")
+    assert wide_rule({"tool_name": "Bash", "input": {"command": "a && b"}}, home=HOME) is None
+    assert wide_rule({"tool_name": "WebFetch", "input": {"url": "https://x.org"}}, home=HOME) is None
+    assert wide_rule({"tool_name": "Edit", "input": "nope"}, home=HOME) is None
+
+
+@pytest.mark.parametrize("folder", [
+    "C:/", "C:/Users", "C:/Users/me",               # a drive root, the home folder and above
+    "C:/Users/me/.claude", "C:/Users/me/.claude/skills",
+    "C:/repo/.git/hooks", "C:/Users/me/.ssh/keys",
+    "C:/Users/me/AppData/Roaming/VaultNotes", "C:/Users/me/AppData/Local/VaultNotes",
+    "C:/notes", "C:/notes/vaults", "C:/notes/vaults/encrypted/sub",  # holds or is in the Encrypted vault
+    "C:/a/../Users/me/.claude", "relative/folder",
+])
+def test_folder_rules_are_refused_where_they_would_reach_too_far(folder: str) -> None:
+    assert folder_ok(folder, "C:/notes/vaults/encrypted", HOME) is False
+
+
+@pytest.mark.parametrize("folder", [
+    "C:/Users/me/repos/vaultnotes", "C:/Users/me/scratch/notes", "C:/Users/me/AppData/Local/Temp/di3632",
+    "C:/notes/vaults/ai-notes",
+])
+def test_folder_rules_are_fine_for_ordinary_work_folders(folder: str) -> None:
+    assert folder_ok(folder, "C:/notes/vaults/encrypted", HOME) is True
+
+
+def test_wide_rules_are_never_offered_for_the_encrypted_vault_or_home(tmp_path: Path) -> None:
+    vault = tmp_path / "notes" / "vaults" / "encrypted"
+    vault.mkdir(parents=True)
+    req = {"tool_name": "Edit", "input": {"file_path": (vault / "x.md").as_posix()}}
+    assert wide_rule(req, vault, home=HOME) is None
+    req = {"tool_name": "Edit", "input": {"file_path": "C:/Users/me/notes.txt"}}
+    assert wide_rule(req, home=HOME) is None  # the folder would be the home folder
+    req = {"tool_name": "Edit", "input": {"file_path": "C:/Users/me/.claude/settings.json"}}
+    assert wide_rule(req, home=HOME) is None
+
+
+def test_wide_covers_matches_files_below_the_folder_and_commands_with_the_prefix() -> None:
+    rules = ["Edit(C:/Users/me/repos/app/**)", "Bash(git diff:*)", "Edit(C:/n/a.md)"]
+
+    def edit(path: str) -> dict[str, Any]:
+        return {"tool_name": "Edit", "input": {"file_path": path}}
+
+    def bash(command: str) -> dict[str, Any]:
+        return {"tool_name": "Bash", "input": {"command": command}}
+
+    assert wide_covers(rules, edit("C:/Users/me/repos/app/src/a.py"), home=HOME)
+    assert wide_covers(rules, edit("c:/users/me/REPOS/app/b.py"), home=HOME)  # Windows paths ignore case
+    assert not wide_covers(rules, edit("C:/Users/me/repos/app2/a.py"), home=HOME)
+    assert not wide_covers(rules, edit("C:/Users/me/repos/app/../../.claude/settings.json"), home=HOME)
+    assert not wide_covers(rules, edit("C:/Users/me/repos/app/.claude/settings.local.json"), home=HOME)
+    assert not wide_covers(rules, edit("C:/Users/me/repos/app/.git/config"), home=HOME)
+    assert wide_covers(rules, bash("git diff HEAD~1 -- a.py"), home=HOME)
+    assert not wide_covers(rules, bash("git diff && rm -rf /"), home=HOME)
+    assert not wide_covers(rules, bash("git push"), home=HOME)
+    assert not wide_covers(rules, {"tool_name": "PowerShell", "input": {"command": "git diff"}}, home=HOME)
+    # A hand-edited settings.json cannot widen anything.
+    assert not wide_covers(["Edit(C:/**)", "Edit(C:/Users/me/**)"], edit("C:/Users/me/x/a.py"), home=HOME)
+    assert not wide_covers(["Bash(rm:*)", "Bash(git diff main:*)"], bash("rm -rf x"), home=HOME)
+    assert not wide_covers(["Edit(C:/notes/**)"], edit("C:/notes/vaults/encrypted/x.md"),
+                           "C:/notes/vaults/encrypted", home=HOME)
+
+
+def test_always_allow_a_folder_saves_one_rule_that_answers_later_questions(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    write = {"tool_name": "Write", "input": {"file_path": (repo / "a.md").as_posix(), "content": "x"},
+             "tool_use_id": "toolu_1"}
+    gate = threading.Event()
+    h = Harness(tmp_path, [AskingProcess([message_start()], [result()], gate), reply(result())])
+    chat_id = h.send(None, "write it", wait=False)["chat"]["id"]
+    folder = h.permit_root / chat_id
+    thread, box = tool_asks(folder, write)
+    ev = first(h, "permission")
+    assert ev["wide"] == f"Always allow edits in {repo.as_posix()}"
+    assert h.manager.answer_permission(chat_id, ev["id"], "wide") == {"always_changed": True}
+    thread.join(3)
+    assert box["answer"] == (True, "")
+    assert h.manager.always_list() == [f"Edit({repo.as_posix()}/**)"]
+    # Another file in the repo, later in the same reply: no pop-up.
+    h.events.clear()
+    other = {**write, "input": {"file_path": (repo / "src" / "b.md").as_posix(), "content": "y"},
+             "tool_use_id": "toolu_2"}
+    thread, box = tool_asks(folder, other)
+    thread.join(3)
+    assert box["answer"] == (True, "")
+    assert "permission" not in h.kinds()
+    gate.set()
+    h.wait()
+    # The folder rule never goes to Claude Code: only VaultNotes matches it.
+    h.send(chat_id, "again")
+    assert "permissions" not in h.settings[1]
+    assert "--allowedTools" not in h.spawned[1][0]
+
+
+def test_wide_cannot_be_picked_when_no_wide_rule_is_offered(tmp_path: Path) -> None:
+    gate = threading.Event()
+    h = Harness(tmp_path, [AskingProcess([message_start()], [result()], gate)])
+    chat_id = h.send(None, "run", wait=False)["chat"]["id"]
+    joined = {"tool_name": "Bash", "input": {"command": "cd x && make"}, "tool_use_id": "t1"}
+    thread, box = tool_asks(h.permit_root / chat_id, joined)
+    ev = first(h, "permission")
+    assert ev["wide"] is None
+    with pytest.raises(ClaudeError) as exc:
+        h.manager.answer_permission(chat_id, ev["id"], "wide")
+    assert exc.value.code == "not_allowed"
+    h.manager.answer_permission(chat_id, ev["id"], "once")
+    thread.join(3)
+    assert box["answer"] == (True, "")
+    gate.set()
+    h.wait()
 
 
 def test_allow_for_the_chat_answers_the_next_question_without_a_pop_up(tmp_path: Path) -> None:

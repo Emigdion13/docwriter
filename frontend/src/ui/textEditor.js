@@ -420,8 +420,8 @@ export function createTextEditor({ onStateChanged, notify }) {
   });
 
   // --------------------------------------------------------------- files
-  async function open() {
-    const res = await bridge.editor_open();
+  async function open(res = null) {
+    res = res || await bridge.editor_open();
     if (res?.error) {
       if (res.error !== 'cancelled') notify?.(res.message || 'That file could not be opened.');
       return;
@@ -623,7 +623,9 @@ export function createTextEditor({ onStateChanged, notify }) {
     getState,
     handleKey,
     newTab: () => newTab(),
-    open,
+    open: () => open(),
+    /* A file linked in a Claude reply: the page only has the link's token. */
+    openChatFile: async (token) => open(await bridge.editor_open_chat_file(token)),
     save: () => save(),
     saveAs: () => saveAs(),
     closeTab: () => closeTab(),

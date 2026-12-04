@@ -636,6 +636,7 @@ BRIDGE_SURFACE = [
     "render_chat",
     # Extra: the Editor space (tests/test_text_editor.py covers what they do).
     "editor_open",
+    "editor_open_chat_file",
     "editor_save",
     "editor_save_as",
     "editor_close",

@@ -1209,11 +1209,13 @@ export const bridge = {
   },
 
   /** Answer a permission pop-up while Claude waits: "once", "always" (saved for every
-      later chat), "chat" (the tool, this chat only) or "deny" (note goes to Claude). */
+      later chat), "wide" (a folder or command prefix, saved for every later chat),
+      "chat" (the tool, this chat only) or "deny" (note goes to Claude). */
   async claude_permission(chat_id, ask_id, choice, note = null) {
     const api = await waitForBridge();
     if (api?.claude_permission) return await api.claude_permission(chat_id, ask_id, choice, note);
     if (choice === 'always') mockClaudeAlways.add(`Edit(C:/mock/${ask_id}.md)`);
+    if (choice === 'wide') mockClaudeAlways.add('Edit(C:/mock/**)');
     events.emit('claude_event', { chat: chat_id, kind: 'permission_done', ids: [ask_id], choice });
     return { ok: true };
   },
@@ -1296,6 +1298,13 @@ export const bridge = {
     if (api?.editor_save_as) return await api.editor_save_as(file_id, text, eol, encoding, name);
     const id = file_id || `mockfile${++mockEditorSeq}`.padEnd(32, '0');
     return { ok: true, file: { id, name: name || 'new.txt', path: `C:\\Users\\you\\${name || 'new.txt'}`, encoding, eol } };
+  },
+
+  /** Open a file linked in a Claude reply, by the link's token (never a path). */
+  async editor_open_chat_file(token) {
+    const api = await waitForBridge();
+    if (api?.editor_open_chat_file) return await api.editor_open_chat_file(token);
+    return { error: 'unavailable', message: 'Opening files needs the desktop app.' };
   },
 
   async editor_close(file_id) {

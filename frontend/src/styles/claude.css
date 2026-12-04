@@ -531,6 +531,14 @@ pre:hover > .cl-copy,
   justify-content: center;
 }
 
+/* "Always allow edits in C:/a/long/folder": keep a long folder on one line. */
+.cl-ask-wide {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* "Always allowed" rules */
 .cl-rules-dialog {
   width: min(560px, calc(100vw - 32px));
@@ -891,4 +899,14 @@ pre:hover > .cl-copy,
 /* Delete sits on the left, away from Save. */
 .cl-project-dialog .cl-project-del {
   margin-right: auto;
+}
+
+/* A file path in a reply: click opens it in the Editor. */
+.cl-md a.cl-file {
+  cursor: pointer;
+  text-decoration: underline dotted;
+  text-underline-offset: 3px;
+}
+.cl-md a.cl-file:hover {
+  text-decoration-style: solid;
 }
