@@ -129,6 +129,7 @@ def main(dev: bool = False) -> None:
         # A crashed WebView2 used to leave a black window for good.
         webview_guard.install(window, app_dir)
         api.set_window(window)
+        api.start_claude_inbox()
         try:
             webview.start(debug=dev, private_mode=True)
         except Exception as e:

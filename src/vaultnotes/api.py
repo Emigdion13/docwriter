@@ -61,6 +61,7 @@ from vaultnotes.links import LinkIndex, count_links, rename_links
 from vaultnotes.models import Note
 from vaultnotes.claude_chat import ClaudeError, ClaudeManager, default_queue_root
 from vaultnotes.claude_map import Book
+from vaultnotes.claude_inbox import InboxReject, InboxRetry, InboxWatcher, default_inbox_root
 from vaultnotes.mcp_server import McpServer
 from vaultnotes.text_editor import TEXT_FILE_TYPES, ChatFileLinks, EditorError, EditorFiles
 from vaultnotes.render import render_markdown, render_preview, toggle_task
@@ -316,6 +317,9 @@ class Api:
         self.claude.load(self._claude_settings().get("chats"))
         self.claude.load_choice(self._claude_settings())
         self.claude.load_always(self._claude_settings().get("always"))
+        #: Requests other tools drop in (tools\juno-watch: Slack asks for Juno).
+        #: Started by the app only (:meth:`start_claude_inbox`), never by tests.
+        self.claude_inbox = InboxWatcher(default_inbox_root(), deliver=self._claude_inbox_deliver)
 
         #: The Editor space's open files, by opaque id; unsaved text stays in the page.
         self.editor_files = EditorFiles()
@@ -353,6 +357,7 @@ class Api:
         # Outside the call lock: the backup's own callbacks need it.
         self.backup.finish_on_close()
         self.terminal.stop()
+        self.claude_inbox.stop()
         self.claude.stop_all()
         self.mcp.stop()
         self.sql.close()
@@ -2842,6 +2847,36 @@ class Api:
         return {"ok": True, **self.claude.send(chat_id, text, **self._claude_paths(),
                                                phi_notes=self._vertex_status()["ready"],
                                                project_id=project_id)}
+
+    def start_claude_inbox(self) -> None:
+        """Start looking at the inbox folder (the app calls this once its window exists)."""
+        self.claude_inbox.start()
+
+    def _claude_inbox_deliver(self, project_name: str, text: str) -> None:
+        """Start a new chat for an inbox request, in the project of that name.
+
+        The project is made when it is missing.  Raises :class:`InboxRetry`
+        while the request cannot start (Claude space off, too many replies),
+        :class:`InboxReject` when it never can.
+        """
+        with self._calls:
+            if self._claude_settings().get("enabled") is not True:
+                raise InboxRetry
+            wanted = project_name.casefold()
+            project = next((p for p in self.claude.projects() if p["name"].casefold() == wanted), None)
+            try:
+                if project is None:
+                    project = self.claude.save_project(None, project_name, "")
+                result = self.claude.send(None, text, **self._claude_paths(),
+                                          phi_notes=self._vertex_status()["ready"], project_id=project["id"])
+            except ClaudeError as exc:
+                if exc.code in ("too_many", "no_claude", "no_folder"):
+                    raise InboxRetry from exc
+                raise InboxReject from exc
+        chat = result.get("chat") or {}
+        # The page adds the chat to its list and says where it came from.
+        self._emit("claude_event", {"chat": chat.get("id"), "kind": "inbox",
+                                    "title": chat.get("title"), "project": project["name"]})
 
     @bridge_method
     def claude_map(self) -> dict[str, Any]:

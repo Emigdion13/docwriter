@@ -682,6 +682,7 @@ def test_bridge_surface_matches_the_documented_api() -> None:
         # lifecycle helpers used by run.py / app.py rather than by JavaScript
         "set_window",
         "close",
+        "start_claude_inbox",  # tests/test_claude_inbox.py
     }
     assert public - documented == set(), f"untested public methods: {sorted(public - documented)}"
 
