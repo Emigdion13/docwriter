@@ -267,3 +267,47 @@ def test_a_reply_claude_starts_by_itself_keeps_the_asker(tmp_path: Path) -> None
     h.wait()
     assert eventually(lambda: h.manager.map_state()["today"]["runs"] == 2)
     assert h.manager.map_state()["recent"][0]["origin"]["who"] == "Ana Ruiz"
+
+
+def test_a_job_with_a_background_agent_stays_on_the_map_until_the_agent_ends(tmp_path: Path) -> None:
+    """Juan's 2026-12-05 report: a Juno chat was working (its agent) but the Map showed nothing."""
+    from tests.test_claude_chat import LiveProcess, assistant, delta, eventually, init_line, result, task_line
+    agent_call = {"type": "tool_use", "id": "t1", "name": "Agent",
+                  "input": {"description": "Nightly job runs", "subagent_type": "log-analyst"}}
+    live = LiveProcess([[
+        init_line(), assistant([agent_call]),
+        task_line("task_started", "a1", tool_use_id="t1", description="Nightly job runs", is_backgrounded=True),
+        line({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1",
+                                                       "content": "Async agent launched"}]}}),
+        delta("Started it."), result(total_cost_usd=0.30),
+    ]])
+    h, pulses = _harness_with_map(tmp_path, live)
+    h.send(None, SLACK_TEXT)
+    assert eventually(lambda: pulses and pulses[-1]["waiting"])
+    [run] = h.manager.map_state()["runs"]
+    assert run["status"] == "working" and run["waiting"] and run["cost"] == 0.30
+    assert run["agents"][0]["kind"] == "log-analyst" and not run["agents"][0]["done"]
+
+    live.emit(task_line("task_progress", "a1", description="Counting runs per night"))
+    assert eventually(lambda: pulses[-1]["agents"][0].get("now") == "Counting runs per night")
+    h._done.clear()
+    live.emit(task_line("task_notification", "a1", status="completed"), init_line(),
+              delta("The job ran every night."), result(total_cost_usd=0.45))
+    h.wait()
+    assert eventually(lambda: h.manager.map_state()["today"]["runs"] == 1)
+    state = h.manager.map_state()
+    [done] = state["recent"]  # one job, not one per reply
+    assert done["origin"]["who"] == "Ana Ruiz" and done["cost"] == pytest.approx(0.45)
+    assert state["runs"][0]["agents"][0]["done"] and not state["runs"][0]["waiting"]
+
+
+def test_a_follow_up_in_the_same_process_counts_only_its_own_cost(tmp_path: Path) -> None:
+    from tests.test_claude_chat import LiveProcess, delta, init_line, result
+    live = LiveProcess([[init_line(), delta("a"), result(total_cost_usd=0.08)],
+                        [init_line(), delta("b"), result(total_cost_usd=0.17)]])
+    h, _ = _harness_with_map(tmp_path, live)
+    chat_id = h.send(None, "one")["chat"]["id"]
+    h.send(chat_id, "two")
+    state = h.manager.map_state()
+    assert [r["cost"] for r in state["recent"]] == [pytest.approx(0.09), pytest.approx(0.08)]
+    assert state["today"]["cost"] == pytest.approx(0.17)

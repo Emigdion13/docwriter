@@ -93,6 +93,8 @@ FLUSH_SECONDS = 0.03
 PULSE_SECONDS = 0.5
 #: A finished reply stays on the Map this long (the page fades it out).
 MAP_LINGER_SECONDS = 45.0
+#: After a job's last background agent ends, how long the Map waits for Claude's answer to it.
+MAP_GRACE_SECONDS = 8.0
 #: Longest one-line summary of a tool call, and longest result preview.
 MAX_SUMMARY_LENGTH = 300
 MAX_PREVIEW_LENGTH = 800
@@ -1187,8 +1189,11 @@ class _Turn:
         run: LiveRun | None = None,
     ) -> None:
         self.manager = manager
-        #: What the Map space draws for the reply being written (a new one each reply).
+        #: What the Map space draws: the job being worked on, from a message going in until
+        #: its reply ended and every agent it started finished.
         self.run = run
+        #: The process's total cost so far (Claude Code's total_cost_usd adds up per process).
+        self.cost_total = 0.0
         self.chat = chat
         self.process = process
         self._kill = kill
@@ -1391,7 +1396,9 @@ class _Turn:
             self.manager._map_auto(self)  # before this line is fed: it is the new reply's first
             self._push({"kind": "turn_start", "auto": True})
         if self.run is not None:
-            self.manager._map_feed(self.run, obj)
+            self.manager._map_feed(self.run, obj, self)
+        if obj.get("type") == "result" and isinstance(obj.get("total_cost_usd"), (int, float)):
+            self.cost_total = float(obj["total_cost_usd"])  # after the run took its share
         if obj.get("type") == "result" and not waiting:
             return  # no reply is waiting for it
         for event in self.translator.feed(obj):
@@ -1473,7 +1480,7 @@ class _Turn:
                 if finished:
                     event = self.manager._turn_done(self, event)
                     if self.run is not None:
-                        self.manager._map_finish(self.run, self.chat)
+                        self.manager._map_finish(self.run, self.chat, self)
                 elif event["kind"] == "turn_start":
                     self.manager._turn_begin(self)
                 self.manager._emit("claude_event", {"chat": self.chat.id, **event})
@@ -1826,7 +1833,9 @@ class ClaudeManager:
         """Send ``text`` into the chat's open process (call under the lock); False when it cannot take it."""
         live.begin()
         chat.turn = live
-        live.run = self._map_new(chat, text)
+        if live.run is not None and live.run.ended is None:
+            self._map_finish(live.run, chat)  # a new ask: the last job leaves the Map
+        live.run = self._map_new(chat, text, live.cost_total)
         if live.write(user_line(text)):
             chat.updated = _now()
             self._map_pulse(live.run, force=True)
@@ -1935,6 +1944,8 @@ class ClaudeManager:
     def _live_ended(self, live: _Turn) -> None:
         """A chat's process exited: questions still open have nobody waiting for them any more."""
         chat = live.chat
+        if live.run is not None and live.run.ended is None:
+            self._map_finish(live.run, chat)  # its agents went with it
         with self._lock:
             if chat.turn is live:
                 chat.turn = None
@@ -2002,29 +2013,49 @@ class ClaudeManager:
         chat = self._chats.get(run.chat)
         return chat.status() if chat is not None and chat.turn is not None else "working"
 
-    def _map_new(self, chat: _Chat, text: Any) -> LiveRun:
-        """A new reply in ``chat``: the Map draws it from now on."""
+    def _map_new(self, chat: _Chat, text: Any, cost_base: float = 0.0) -> LiveRun:
+        """A new job in ``chat``: the Map draws it from now on."""
         project = self._projects.get(chat.project) if chat.project else None
-        run = LiveRun(chat.id, chat.title, project.name if project else None, text, self.book)
+        run = LiveRun(chat.id, chat.title, project.name if project else None, text, self.book,
+                      cost_base=cost_base)
         with self._map_lock:
             self._runs[chat.id] = run
         return run
 
     def _map_auto(self, live: _Turn) -> None:
-        """Claude Code started a reply of its own (an agent finished): same asker as the last one."""
+        """Claude Code started a reply of its own (an agent finished).
+
+        The job its agents were working on goes on; after the job left the Map
+        (the agents had all ended), a new one starts with the same asker.
+        """
         before = live.run
-        live.run = self._map_new(live.chat, None)
+        if before is not None and before.ended is None:
+            with self._map_lock:
+                before.waiting = False
+            self._map_pulse(before, force=True)
+            return
+        live.run = self._map_new(live.chat, None, live.cost_total)
         if before is not None:
             live.run.origin = dict(before.origin)
         self._map_pulse(live.run, force=True)
 
-    def _map_feed(self, run: LiveRun, obj: Any) -> None:
+    def _map_feed(self, run: LiveRun, obj: Any, live: _Turn | None = None) -> None:
         if run.ended is not None:
-            return  # the reply ended; a background agent's later lines belong to no reply
+            return  # the job left the Map; later lines belong to no job
         with self._map_lock:
             changed = run.feed(obj)
         if changed:
             self._map_pulse(run)
+        if run.waiting and live is not None and not live.active and not live.running_tasks():
+            # The last agent ended.  Claude usually answers it at once, which goes on
+            # with this job (_map_auto); give it a moment before the job leaves the Map.
+            timer = threading.Timer(MAP_GRACE_SECONDS, self._map_settle, (run, live))
+            timer.daemon = True
+            timer.start()
+
+    def _map_settle(self, run: LiveRun, live: _Turn) -> None:
+        if run.ended is None and run.waiting and not live.active and not live.running_tasks():
+            self._map_finish(run, live.chat)
 
     def _map_pulse(self, run: LiveRun, force: bool = False) -> None:
         """Tell the page about ``run``: at most every :data:`PULSE_SECONDS`, the last word always."""
@@ -2047,7 +2078,15 @@ class ClaudeManager:
         except Exception:  # noqa: BLE001 - the Map is a nicety; never break a reply over it
             pass
 
-    def _map_finish(self, run: LiveRun, chat: _Chat) -> None:
+    def _map_finish(self, run: LiveRun, chat: _Chat, live: _Turn | None = None) -> None:
+        """The reply ended.  With ``live`` and agents still running in it, the job waits for them."""
+        if run.ended is not None:
+            return
+        if live is not None and live.alive() and live.running_tasks():
+            with self._map_lock:
+                run.waiting, run.tool = True, None
+            self._map_pulse(run, force=True)
+            return
         with self._map_lock:
             run.finish(chat.outcome or "failed")
             snapshot = run.snapshot()
