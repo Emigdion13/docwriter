@@ -1,0 +1,137 @@
+/* =================================================================
+   HISTORY  (frontend/src/styles/history.css)
+   The History space: every finished reply as a row.  The header and stat
+   tiles reuse the Dashboard's (map.css); colours come from theme tokens.
+   ================================================================= */
+
+/* ---- Showing and hiding: like the Dashboard, it takes the list's column too ---- */
+.ws-history { display: none; }
+.app.history-mode > .notelist { display: none; }
+.app.history-mode > .workspace { grid-column: 2 / 4; }
+.app.history-mode .workspace > :not(.ws-history) { display: none; }
+.app.history-mode .ws-history { display: flex; }
+.app.panels-collapsed.history-mode > .workspace { grid-column: 3; }
+
+.ws-history {
+  --run: var(--claude);
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+  gap: 10px;
+  color: var(--text);
+}
+
+.hist-head .map-stats { flex-wrap: wrap; justify-content: flex-end; }
+.hist-head .stat { min-width: 92px; }
+.hist-logo {
+  width: 34px; height: 34px; border-radius: 50%; flex: none;
+  border: 2px solid color-mix(in srgb, var(--claude) 70%, transparent);
+  background:
+    linear-gradient(var(--claude), var(--claude)) 50% 30% / 2px 34% no-repeat,
+    linear-gradient(var(--claude), var(--claude)) 64% 50% / 30% 2px no-repeat,
+    radial-gradient(circle, color-mix(in srgb, var(--claude) 18%, transparent), transparent 70%);
+  box-shadow: 0 0 12px color-mix(in srgb, var(--claude) 30%, transparent);
+}
+
+/* ---- Filters ---- */
+.hist-bar {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 10px 14px;
+  border-radius: var(--r-panel);
+  background: var(--glass);
+  border: 1px solid var(--glass-border);
+}
+.hist-chips { display: flex; gap: 4px; padding: 3px; border-radius: 999px; background: var(--glass-strong); border: 1px solid var(--glass-border); }
+.hist-chips button {
+  all: unset; cursor: pointer;
+  padding: 4px 11px; border-radius: 999px;
+  font-size: 12px; color: var(--muted);
+  transition: background .15s, color .15s;
+}
+.hist-chips button:hover { color: var(--text); }
+.hist-chips button.on { background: color-mix(in srgb, var(--claude) 22%, transparent); color: var(--text); font-weight: 600; }
+.hist-chips button:focus-visible { outline: 2px solid var(--claude); outline-offset: 1px; }
+.hist-search {
+  flex: 1; min-width: 180px;
+  padding: 6px 12px; border-radius: 999px;
+  background: var(--glass-strong); border: 1px solid var(--glass-border);
+  color: var(--text); font: inherit; font-size: 12.5px;
+}
+.hist-search:focus { outline: none; border-color: color-mix(in srgb, var(--claude) 55%, transparent); }
+
+/* ---- The table ---- */
+.hist-table {
+  flex: 1; min-height: 0;
+  display: flex; flex-direction: column;
+  border-radius: var(--r-panel);
+  background: var(--glass);
+  border: 1px solid var(--glass-border);
+  overflow: hidden;
+}
+.hist-body { flex: 1; min-height: 0; overflow-y: auto; }
+.hist-row {
+  all: unset; box-sizing: border-box; width: 100%;
+  display: grid;
+  grid-template-columns: 118px minmax(180px, 1fr) 118px 62px 70px 90px 108px 66px 56px;
+  align-items: center; gap: 10px;
+  padding: 8px 14px;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  --s: var(--success);
+}
+.hist-row .num { text-align: right; }
+.hist-th {
+  font-size: 10.5px; color: var(--muted); text-transform: uppercase; letter-spacing: .06em;
+  border-bottom: 1px solid var(--glass-border);
+  background: var(--glass-strong);
+}
+.hist-item { border-bottom: 1px solid color-mix(in srgb, var(--glass-border) 60%, transparent); }
+.hist-item > .hist-row { cursor: pointer; transition: background .15s; }
+.hist-item > .hist-row:hover { background: color-mix(in srgb, var(--claude) 7%, transparent); }
+.hist-item > .hist-row:focus-visible { outline: 2px solid var(--claude); outline-offset: -2px; }
+.hist-item.open > .hist-row { background: color-mix(in srgb, var(--claude) 10%, transparent); }
+
+.hc-when { color: var(--muted); font-size: 12px; }
+.hc-req { display: flex; flex-direction: column; min-width: 0; }
+.hc-req b, .hc-req small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hc-req b { font-weight: 600; }
+.hc-req small { color: var(--muted); font-size: 11.5px; }
+.hist-row.via-slack .hc-req small::before { content: 'Slack · '; color: color-mix(in srgb, var(--claude) 80%, var(--text)); }
+.hc-st { display: flex; align-items: center; gap: 6px; color: var(--s); font-size: 11.5px; font-weight: 600; }
+.hc-st i { width: 7px; height: 7px; border-radius: 50%; background: var(--s); flex: none; }
+.hist-row.st-failed { --s: var(--danger); }
+.hist-row.st-stopped { --s: var(--muted); }
+.hist-row.st-denied { --s: var(--warning); }
+.hc-cost { font-weight: 600; }
+.hc-ctx[data-ctx="warm"] { color: var(--warning); }
+.hc-ctx[data-ctx="hot"] { color: var(--danger); }
+
+/* ---- One row opened ---- */
+.hist-detail {
+  display: grid; grid-template-columns: minmax(200px, 1fr) minmax(260px, 2fr); gap: 8px 24px;
+  padding: 6px 18px 14px 146px;
+  font-size: 12.5px;
+  animation: orb-in .3s var(--ease) both;
+}
+.hist-detail h5 { margin: 6px 0 6px; font: 600 10.5px var(--font-ui); text-transform: uppercase; letter-spacing: .08em; color: var(--muted); }
+.hist-detail dl { display: grid; grid-template-columns: auto 1fr; gap: 3px 14px; margin: 0; }
+.hist-detail dt { color: var(--muted); }
+.hist-detail dd { margin: 0; font-variant-numeric: tabular-nums; }
+.hd-agents { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.hd-agents li { display: grid; grid-template-columns: minmax(110px, 170px) 54px 70px 50px; gap: 10px; }
+.hd-agents li.bad { color: var(--danger); }
+.hd-agents li span { color: var(--muted); font-variant-numeric: tabular-nums; }
+.hd-trail { display: flex; flex-wrap: wrap; gap: 5px; }
+.hd-foot { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 10px; color: var(--muted); font-size: 11.5px; padding-top: 4px; }
+.hist-detail .none { color: var(--faint); }
+.hist-empty { padding: 36px 16px; text-align: center; color: var(--faint); font-size: 13px; }
+
+/* A narrow window: drop the less needed columns. */
+@media (max-width: 1100px) {
+  .hist-row { grid-template-columns: 100px minmax(150px, 1fr) 104px 58px 66px 56px; }
+  .hist-row > :nth-child(6), .hist-row > :nth-child(7), .hist-row > :nth-child(8) { display: none; }
+  .hist-detail { grid-template-columns: 1fr; padding-left: 18px; }
+}
+
+/* The floating live orbs would cover the table's right-hand columns; the Dashboard is one click away. */
+body:has(.app.history-mode) .map-float { display: none; }

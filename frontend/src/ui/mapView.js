@@ -36,7 +36,7 @@ export function fmtCost(usd, exact = true) {
   return exact ? t : `~${t}`;
 }
 
-const fmtTokens = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(n >= 1e7 ? 0 : 1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n || 0));
+export const fmtTokens = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(n >= 1e7 ? 0 : 1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n || 0));
 
 function ago(ms) {
   const s = Math.round((Date.now() - ms) / 1000);
@@ -45,7 +45,7 @@ function ago(ms) {
   return `${Math.round(s / 3600)} h ago`;
 }
 
-const modelName = (m) => {
+export const modelName = (m) => {
   if (!m) return 'Claude';
   const x = /claude-([a-z]+)-(\d+)-(\d+)/i.exec(m);
   return x ? `${x[1][0].toUpperCase()}${x[1].slice(1)} ${x[2]}.${x[3]}` : m;
@@ -113,7 +113,7 @@ function ringSvg() {
   </svg>`;
 }
 
-function statusWord(s) {
+export function statusWord(s) {
   return { working: 'Working', ask: 'Needs you', replied: 'Done', posted: 'Done · posted', denied: 'Done · needs OK', failed: 'Failed', stopped: 'Stopped' }[s] || 'Working';
 }
 const isLive = (s) => s === 'working' || s === 'ask';
@@ -330,7 +330,7 @@ export function createMapView({ onOpenChat, onStateChanged } = {}) {
     <header class="map-head">
       <div class="map-brand">
         <span class="map-logo" aria-hidden="true"><i></i><i></i><i></i></span>
-        <div><h2>Map</h2><p>Claude and Juno at work, live</p></div>
+        <div><h2>Dashboard</h2><p>Claude and Juno at work, live</p></div>
       </div>
       <div class="map-stats">
         <div class="stat stat-live"><span class="stat-v" data-k="live">0</span><span class="stat-k">Live now</span></div>

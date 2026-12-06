@@ -213,3 +213,11 @@ def test_the_context_goes_to_send_not_to_the_window(api: Api, monkeypatch: pytes
     api._claude_inbox_deliver("Support", "From Tim:\n> hi", "ids and rules")
     assert sent.calls[0]["context"] == "ids and rules"
     assert sent.events[0][1]["text"] == "From Tim:\n> hi"
+
+
+def test_the_history_space_reads_finished_replies_through_the_bridge(api: Api) -> None:
+    api.claude.run_log.add({"chat": "c" * 32, "status": "posted", "cost": 1.5, "cost_exact": True,
+                            "origin": {"via": "slack", "who": "Ana", "where": "#support"}})
+    res = api.claude_runs()
+    assert res["ok"] and res["runs"][0]["status"] == "posted" and res["runs"][0]["who"] == "Ana"
+    assert res["runs"][0]["title"] is None  # no such chat in the list

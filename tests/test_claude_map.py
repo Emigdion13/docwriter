@@ -311,3 +311,69 @@ def test_a_follow_up_in_the_same_process_counts_only_its_own_cost(tmp_path: Path
     state = h.manager.map_state()
     assert [r["cost"] for r in state["recent"]] == [pytest.approx(0.09), pytest.approx(0.08)]
     assert state["today"]["cost"] == pytest.approx(0.17)
+
+
+def test_origin_reads_the_current_juno_header() -> None:
+    text = "Juno · Pat Example in #product-dataingest\n\n> @Juan Nunez Juno, why is this empty?"
+    assert origin_of(text) == {"who": "Pat Example", "where": "#product-dataingest", "via": "slack"}
+    assert origin_of("Juno · Pat Example in Slack\n\n> hi")["where"] == "Slack"
+    assert origin_of("I asked Juno · Bo in #x about it")["via"] == "app"  # only at the start
+
+
+# -- the History space -------------------------------------------------------
+def test_manager_logs_each_finished_reply_for_the_history(tmp_path: Path) -> None:
+    from vaultnotes.claude_runs import RunLog
+
+    done = threading.Event()
+    lines = [line(INIT),
+             line(main_msg("m1", USAGE, tool("a1", "Agent", description="Look up patient 12", subagent_type="Explore"))),
+             line(sub_msg("s1", "a1", tool("s1t", "Grep", pattern="x"))),
+             line(result_for("a1")), line(RESULT)]
+    root = tmp_path / "notes"
+    root.mkdir()
+    log = RunLog(tmp_path / "claude-runs.jsonl")
+    manager = ClaudeManager(lambda *_: None, spawn=lambda *a: FakeProcess(lines), find=lambda: "claude",
+                            kill=lambda p: p.kill(), queue_root=tmp_path / "q", permit_root=tmp_path / "p",
+                            on_map=lambda s: done.set() if s["status"] not in ("working", "ask") else None,
+                            run_log=log)
+    project = manager.save_project(None, "Support", "")
+    text = "Juno · Ana Ruiz in #support\n\n> why did PA 12 fail"
+    chat_id = manager.send(None, text, cwd=root, encrypted_dir=root / "vaults" / "encrypted", notes_root=root,
+                           project_id=project["id"])["chat"]["id"]
+    assert done.wait(5), "the reply never ended"
+
+    raw = (tmp_path / "claude-runs.jsonl").read_text(encoding="utf-8")
+    assert "PA 12" not in raw and "patient" not in raw and "Look up" not in raw  # no titles or text on disk
+    [row] = manager.run_history()
+    assert row["chat"] == chat_id and row["status"] == "replied" and row["cost"] == 0.5 and row["exact"]
+    assert row["via"] == "slack" and row["who"] == "Ana Ruiz" and row["where"] == "#support"
+    assert row["agents"] == [{"kind": "Explore", "ok": True, "ms": row["agents"][0]["ms"], "steps": 1}]
+    assert row["model"] == "claude-opus-5-5" and row["tokens"]["output"] > 0 and row["context"]["used"] > 0
+    assert row["title"] == manager._chat(chat_id).title and row["project"] == "Support"  # looked up now
+    manager.forget(chat_id)
+    assert manager.run_history()[0]["title"] is None  # removed chat: the row stays, without a title
+
+
+def test_the_run_log_keeps_the_newest_and_skips_damaged_lines(tmp_path: Path) -> None:
+    from vaultnotes.claude_runs import TRIM_SLACK, RunLog
+
+    path = tmp_path / "runs.jsonl"
+    log = RunLog(path, max_runs=3)
+    for i in range(3 + TRIM_SLACK + 1):
+        log.add({"chat": f"c{i}", "status": "replied", "cost": 0.1, "origin": {"via": "app", "who": "You"}})
+    assert len(path.read_text(encoding="utf-8").splitlines()) == 3  # trimmed once well past the cap
+    with path.open("a", encoding="utf-8") as f:
+        f.write("not json\n")
+    rows = log.read()
+    assert [r["chat"] for r in rows] == [f"c{3 + TRIM_SLACK}", f"c{2 + TRIM_SLACK}", f"c{1 + TRIM_SLACK}"]
+    assert rows[0]["who"] == "" and rows[0]["via"] == "app"  # a typed chat keeps no name
+    assert RunLog(tmp_path / "missing.jsonl").read() == []
+
+
+def test_a_run_record_holds_only_known_fields() -> None:
+    from vaultnotes.claude_runs import record
+
+    row = record({"chat": "c", "status": "weird", "cost": -1, "title": "secret", "tool": {"summary": "secret"},
+                  "agents": [{"kind": "code-tracer", "label": "secret", "now": "secret", "ok": False, "ms": 5}]})
+    assert "secret" not in json.dumps(row)
+    assert row["status"] == "failed" and row["cost"] == 0.0 and row["agents"][0]["ok"] is False

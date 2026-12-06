@@ -1357,6 +1357,14 @@ export const bridge = {
     return mockMapState();
   },
 
+  /** The History space: every finished reply kept on this PC, newest first
+      (numbers only; each title is looked up from the chat list). */
+  async claude_runs() {
+    const api = await waitForBridge();
+    if (api?.claude_runs) return await api.claude_runs();
+    return { ok: true, runs: mockRuns() };
+  },
+
   /** project_id null creates a project; otherwise its name and instructions change. */
   async claude_project_save(project_id, name, instructions) {
     const api = await waitForBridge();
@@ -1738,3 +1746,25 @@ export const bridge = {
     return { ok: true };
   },
 };
+
+/* Sample History rows for the browser preview (no Python). */
+function mockRuns() {
+  const now = Date.now(), H = 3_600_000;
+  const row = (i, hoursAgo, o) => ({
+    chat: `mock-run-${i}`, project: 'Support', via: 'app', who: '', where: '', status: 'replied',
+    started: now - hoursAgo * H - (o.ms || 60_000), ended: now - hoursAgo * H, ms: 60_000,
+    model: 'claude-opus-5-5', cost: 0.5, exact: true,
+    tokens: { input: 40, output: 6_000, cache_read: 900_000, cache_write: 60_000 },
+    context: { used: 80_000, window: 1_000_000 }, tools: 12, trail: ['Read', 'Grep', 'Bash'], agents: [],
+    title: `Sample reply ${i}`, ...o
+  });
+  return [
+    row(1, 0.3, { via: 'slack', who: 'Pat Example', where: '#product-dataingest', status: 'posted', title: 'Juno · Pat Example in #product-dataingest',
+      ms: 14 * 60_000, cost: 3.96, tools: 61, trail: ['Agent', 'mcp__plugin_slack_slack__slack_read_thread', 'Bash', 'Agent', 'mcp__plugin_slack_slack__slack_send_message'],
+      agents: [{ kind: 'code-tracer', ok: true, ms: 320_000, steps: 22 }, { kind: 'db-sampler', ok: true, ms: 280_000, steps: 15 }, { kind: 'post-auditor', ok: true, ms: 90_000, steps: 6 }] }),
+    row(2, 2, { ms: 3 * 60_000, cost: 0.31, project: 'Self Improvement' }),
+    row(3, 5, { via: 'slack', who: 'Ana Ruiz', where: '#support', status: 'failed', cost: 1.01, ms: 8 * 60_000, title: null }),
+    row(4, 30, { cost: 0.08, ms: 40_000, project: null, exact: false }),
+    row(5, 80, { status: 'stopped', cost: 0.22, ms: 2 * 60_000 })
+  ];
+}

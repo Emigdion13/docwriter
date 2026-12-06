@@ -61,6 +61,7 @@ from vaultnotes.links import LinkIndex, count_links, rename_links
 from vaultnotes.models import Note
 from vaultnotes.claude_chat import ClaudeError, ClaudeManager, default_queue_root
 from vaultnotes.claude_map import Book
+from vaultnotes.claude_runs import RunLog
 from vaultnotes.claude_inbox import InboxBusy, InboxReject, InboxRetry, InboxWatcher, default_inbox_root
 from vaultnotes.claude_paste import PasteError, save_image
 from vaultnotes.mcp_server import McpServer
@@ -312,6 +313,8 @@ class Api:
             # (numbers only) sit next to the queue folders on this PC.
             on_map=lambda run: self._emit("claude_map", run),
             map_book=Book(default_queue_root().parent / "claude-map.json"),
+            # The History space: every finished reply, numbers only, on this PC.
+            run_log=RunLog(default_queue_root().parent / "claude-runs.jsonl"),
         )
         # Projects first: a chat whose project is missing is loaded as an ordinary chat.
         self.claude.load_projects(self._claude_settings().get("projects"))
@@ -2900,6 +2903,11 @@ class Api:
         Live changes arrive as ``claude_map`` events; this is the picture to start from.
         """
         return self.claude.map_state()
+
+    @bridge_method
+    def claude_runs(self) -> dict[str, Any]:
+        """The History space: every finished reply kept on this PC, newest first."""
+        return {"ok": True, "runs": self.claude.run_history()}
 
     @bridge_method
     def claude_project_save(self, project_id: str | None, name: str, instructions: str) -> dict[str, Any]:
