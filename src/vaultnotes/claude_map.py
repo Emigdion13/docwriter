@@ -38,6 +38,8 @@ AGENT_TOOLS = ("Agent", "Task")
 TRAIL = 8
 #: Finished runs the Map lists under "Recent" (memory only: titles may hold PHI).
 RECENT = 12
+#: Task statuses after which an agent or background command no longer runs (as claude_chat).
+TASK_ENDED = frozenset({"completed", "failed", "killed", "stopped", "cancelled", "canceled", "error"})
 
 _FROM_RE = re.compile(r"^From:\s*(.+?)(?:\s*\([A-Z0-9]+\))?\s*$", re.M)
 _CHANNEL_RE = re.compile(r"^Channel:\s*(.+?)(?:\s*\([A-Z0-9]+\))?\s*$", re.M)
@@ -189,8 +191,17 @@ class LiveRun:
 
     def __init__(
         self, chat_id: str, title: str, project: str | None, text: Any, book: Book,
-        clock: Callable[[], float] = time.time,
+        clock: Callable[[], float] = time.time, cost_base: float = 0.0,
     ) -> None:
+        #: The process's total cost when this run began: ``total_cost_usd`` adds up
+        #: over every reply of one process (measured 2026-12-05: 0.079 then 0.169).
+        self.cost_base = cost_base
+        #: The reply ended but agents it started in the background still run.
+        self.waiting = False
+        #: Claude Code task id -> key in :attr:`agents`.
+        self._tasks: dict[str, str] = {}
+        #: Message ids already inside the exact cost of the last ``result``.
+        self._priced: set[str] = set()
         self.chat = chat_id
         self.title = title
         self.project = project
@@ -225,6 +236,8 @@ class LiveRun:
         if kind == "system" and obj.get("subtype") == "init" and isinstance(obj.get("model"), str):
             self.model = obj["model"][:80]
             return True
+        if kind == "system" and str(obj.get("subtype", "")).startswith("task_"):
+            return self._task(obj)
         if kind == "assistant":
             return self._assistant(obj.get("message"), parent)
         if kind == "user":
@@ -285,6 +298,8 @@ class LiveRun:
             tool_id = block.get("tool_use_id")
             if tool_id in self.agents and not self.agents[tool_id]["done"]:
                 agent = self.agents[tool_id]
+                if agent.get("background"):
+                    continue  # "launched" only: its task_notification says when it ends
                 agent.update(done=True, ok=block.get("is_error") is not True, tool=None, ended=self._clock())
                 changed = True
             elif tool_id is not None and tool_id == self._tool_id:
@@ -292,10 +307,56 @@ class LiveRun:
                 changed = True
         return changed
 
+    def _task(self, obj: dict[str, Any]) -> bool:
+        """An agent or background command Claude Code reports (task_started/progress/updated/notification)."""
+        subtype, task_id = obj.get("subtype"), obj.get("task_id")
+        if not isinstance(task_id, str) or not task_id or len(task_id) > 100:
+            return False
+        key = self._tasks.get(task_id)
+        if subtype == "task_started":
+            tool_id = obj.get("tool_use_id")
+            if isinstance(tool_id, str) and tool_id in self.agents:
+                key = tool_id
+            else:
+                key = key or f"task:{task_id}"
+                if key not in self.agents:
+                    task_type = str(obj.get("task_type") or "")
+                    kind = obj.get("subagent_type") or (
+                        "command" if "bash" in task_type or "shell" in task_type else task_type or "task")
+                    self.agents[key] = {
+                        "id": key, "kind": str(kind)[:40], "label": str(obj.get("description") or "Task")[:80],
+                        "tool": None, "steps": 0, "done": False, "ok": True,
+                        "started": self._clock(), "ended": None,
+                    }
+            if obj.get("is_backgrounded") is True:
+                self.agents[key]["background"] = True
+            self._tasks[task_id] = key
+            return True
+        agent = self.agents.get(key) if key else None
+        if agent is None:
+            return False
+        usage = obj.get("usage") if isinstance(obj.get("usage"), dict) else {}
+        if isinstance(usage.get("tool_uses"), int):
+            agent["steps"] = max(agent["steps"], usage["tool_uses"])
+        if subtype == "task_progress":
+            if isinstance(obj.get("description"), str) and obj["description"].strip():
+                agent["now"] = " ".join(obj["description"].split())[:80]
+            return True
+        patch = obj.get("patch") if isinstance(obj.get("patch"), dict) else {}
+        status = obj.get("status") if subtype == "task_notification" else patch.get("status")
+        if isinstance(status, str) and status.lower() in TASK_ENDED and not agent["done"]:
+            agent.update(done=True, ok=status.lower() == "completed", tool=None, ended=self._clock())
+            return True
+        return False
+
+    def running_agents(self) -> int:
+        return sum(1 for agent in self.agents.values() if not agent["done"])
+
     def _result(self, obj: dict[str, Any]) -> bool:
         cost = obj.get("total_cost_usd")
         if isinstance(cost, (int, float)):
-            self.cost = float(cost)
+            self.cost = max(float(cost) - self.cost_base, 0.0)
+            self._priced = set(self._usage)
         usage = obj.get("modelUsage")
         self.book.learn(usage)
         return True
@@ -314,9 +375,10 @@ class LiveRun:
         self.book.add_run(self.cost_now(), int((self.ended - self.started) * 1000))
 
     def cost_now(self) -> float:
-        if self.cost is not None:
-            return self.cost
-        return sum(weighted(usage) * self.book.rate(model or self.model) for model, usage in self._usage.values())
+        """The exact cost of the replies that ended, plus an estimate for what came after."""
+        guess = sum(weighted(usage) * self.book.rate(model or self.model)
+                    for mid, (model, usage) in self._usage.items() if mid not in self._priced)
+        return (self.cost or 0.0) + guess
 
     def tokens(self) -> dict[str, int]:
         total = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
@@ -335,7 +397,9 @@ class LiveRun:
             "status": self.outcome if self.ended else (status or "working"),
             "started": int(self.started * 1000), "ended": int(self.ended * 1000) if self.ended else None,
             "elapsed_ms": int((now - self.started) * 1000),
-            "model": self.model, "cost": round(self.cost_now(), 4), "cost_exact": self.cost is not None,
+            "model": self.model, "cost": round(self.cost_now(), 4),
+            "cost_exact": self.cost is not None and set(self._usage) <= self._priced,
+            "waiting": self.waiting and not self.ended,
             "tokens": self.tokens(),
             "context": {"used": self.context, "window": self.book.window(self.model)},
             "tool": dict(self.tool) if self.tool else None, "tools": self.tools, "trail": list(self.trail),
