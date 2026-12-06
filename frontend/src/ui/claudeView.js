@@ -1106,6 +1106,18 @@ export function createClaudeView({ onStateChanged, notify, onOpenFile }) {
     if (ev.kind === 'permission_done') { dropAsks(ev.ids); refreshChats(); return; }
     // A tool on this PC (juno-watch) started a chat: list it and say so.
     if (ev.kind === 'inbox') {
+      // Draw it like a chat typed here: the request as the first bubble, then the
+      // reply as it streams.  Opening it before Claude Code writes its history
+      // file would otherwise show an empty chat.
+      if (!byChat(ev.chat) && typeof ev.text === 'string') {
+        const thread = buildThread(ev.chat, ev.title, ev.project_id || null);
+        thread.loaded = true; // drawn live from here: no history replay on top
+        addUser(thread, ev.text);
+        thread.running = true;
+        setStatus(thread, 'Thinking…');
+        for (const kept of early.get(ev.chat) || []) handle(thread, kept);
+        early.delete(ev.chat);
+      }
       refreshChats();
       notify?.(`New request in ${ev.project || 'a project'}: ${ev.title || 'chat'}`);
       return;
@@ -1385,6 +1397,55 @@ export function createClaudeView({ onStateChanged, notify, onOpenFile }) {
   });
   stopBtn.onclick = () => stop();
   input.addEventListener('input', autosize);
+
+  /* A pasted picture: Python saves it on this PC and the message names the file
+     ("[Image: C:\...\paste-….png]"); Claude opens it with its Read tool. */
+  function readAsDataUrl(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(file);
+    });
+  }
+
+  function insertAtCursor(text) {
+    const start = input.selectionStart ?? input.value.length;
+    const end = input.selectionEnd ?? start;
+    const before = input.value.slice(0, start);
+    const after = input.value.slice(end);
+    const lead = before && !before.endsWith('\n') ? '\n' : '';
+    const tail = after && !after.startsWith('\n') ? '\n' : '';
+    input.value = before + lead + text + tail + after;
+    const caret = (before + lead + text).length;
+    input.setSelectionRange(caret, caret);
+    if (active) active.draft = input.value;
+    autosize();
+  }
+
+  input.addEventListener('paste', async (e) => {
+    const files = [...(e.clipboardData?.items || [])]
+      .filter(item => item.kind === 'file' && item.type.startsWith('image/'))
+      .map(item => item.getAsFile())
+      .filter(Boolean);
+    if (!files.length) return; // plain text pastes as usual
+    e.preventDefault();
+    for (const file of files) {
+      let res;
+      try {
+        res = await bridge.claude_paste_image(await readAsDataUrl(file));
+      } catch {
+        res = { error: 'internal_error' };
+      }
+      if (res?.error || !res?.path) {
+        notify?.(res?.message || 'That picture could not be pasted.');
+        continue;
+      }
+      insertAtCursor(`[Image: ${res.path}]`);
+    }
+    input.focus();
+  });
+
   input.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
       e.preventDefault();

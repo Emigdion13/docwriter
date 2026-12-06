@@ -62,6 +62,7 @@ from vaultnotes.models import Note
 from vaultnotes.claude_chat import ClaudeError, ClaudeManager, default_queue_root
 from vaultnotes.claude_map import Book
 from vaultnotes.claude_inbox import InboxReject, InboxRetry, InboxWatcher, default_inbox_root
+from vaultnotes.claude_paste import PasteError, save_image
 from vaultnotes.mcp_server import McpServer
 from vaultnotes.text_editor import TEXT_FILE_TYPES, ChatFileLinks, EditorError, EditorFiles
 from vaultnotes.render import render_markdown, render_preview, toggle_task
@@ -2874,9 +2875,11 @@ class Api:
                     raise InboxRetry from exc
                 raise InboxReject from exc
         chat = result.get("chat") or {}
-        # The page adds the chat to its list and says where it came from.
-        self._emit("claude_event", {"chat": chat.get("id"), "kind": "inbox",
-                                    "title": chat.get("title"), "project": project["name"]})
+        # The page adds the chat to its list, says where it came from, and draws
+        # the request as the chat's first message (no history file exists yet).
+        self._emit("claude_event", {"chat": chat.get("id"), "kind": "inbox", "text": text,
+                                    "title": chat.get("title"), "project": project["name"],
+                                    "project_id": project["id"]})
 
     @bridge_method
     def claude_map(self) -> dict[str, Any]:
@@ -2964,6 +2967,20 @@ class Api:
         """What was said in a chat, read from Claude Code's own history file."""
         self._require_claude()
         return {"ok": True, "events": self.claude.history(chat_id, self.config.notes_root)}
+
+    @bridge_method
+    def claude_paste_image(self, data: str) -> dict[str, Any]:
+        """Save a picture pasted in the composer (base64); the message then names its path.
+
+        It goes to ``%LOCALAPPDATA%\\VaultNotes\\claude-paste`` (this PC only, never
+        backed up: a screenshot may hold PHI), and Claude may Read it without a pop-up.
+        """
+        self._require_claude()
+        try:
+            path = save_image(self.claude.paste_root, data)
+        except PasteError as exc:
+            return _error(exc.code, exc.message)
+        return {"ok": True, "path": str(path)}
 
     @bridge_method
     def claude_seen(self, chat_id: str) -> dict[str, Any]:
