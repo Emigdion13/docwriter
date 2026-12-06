@@ -2156,6 +2156,39 @@ def test_an_inbox_chat_keeps_its_hidden_context_on_every_turn_and_across_a_resta
     assert fresh.dump() == saved  # survives a restart
 
 
+def test_an_inbox_thread_is_found_again_and_a_follow_up_brings_its_own_context(tmp_path: Path) -> None:
+    h = Harness(tmp_path, [reply(delta("a"), result()), reply(delta("b"), result()), reply(delta("c"), result())])
+
+    def prompt_at(i: int) -> str:
+        argv = h.spawned[i][0]
+        return argv[argv.index("--append-system-prompt") + 1]
+
+    assert h.manager.thread_chat("C1:1.0") is None
+    chat_id = h.manager.send(None, "Juno · Tim\n\n> first", cwd=h.root, encrypted_dir=h.encrypted,
+                             notes_root=h.root, context="From Tim, ts 1.0", thread="C1:1.0")["chat"]["id"]
+    h.wait()
+    assert h.manager.thread_chat("C1:1.0") == chat_id and h.manager.thread_chat("C1:9.9") is None
+    h.manager.send(chat_id, "Juno · Ann\n\n> follow-up", cwd=h.root, encrypted_dir=h.encrypted,
+                   notes_root=h.root, context="From Ann, ts 1.5", thread="C1:1.0")
+    h.wait()
+    assert "From Ann, ts 1.5" in prompt_at(1) and "From Tim" not in prompt_at(1)  # the follow-up's asker wins
+    assert h.spawned[1][0][h.spawned[1][0].index("--resume") + 1] == h.manager._chat(chat_id).session_id
+    h.send(chat_id, "typed by Juan")
+    assert "From Ann, ts 1.5" in prompt_at(2)  # a turn typed here keeps the last context
+    saved = h.manager.dump()
+    assert {c["id"]: c.get("thread") for c in saved}[chat_id] == "C1:1.0"
+    fresh = ClaudeManager(lambda *_: None)
+    fresh.load(saved)
+    assert fresh.thread_chat("C1:1.0") == chat_id  # found again after a restart
+
+
+def test_too_long_a_thread_key_is_refused(tmp_path: Path) -> None:
+    h = Harness(tmp_path, [])
+    with pytest.raises(ClaudeError) as exc:
+        h.manager.send(None, "hi", cwd=h.root, encrypted_dir=h.encrypted, notes_root=h.root, thread="x" * 121)
+    assert exc.value.code == "invalid_input"
+
+
 def test_too_much_context_is_refused(tmp_path: Path) -> None:
     h = Harness(tmp_path, [])
     with pytest.raises(ClaudeError) as exc:

@@ -89,6 +89,8 @@ MAX_RUNNING = 4
 MAX_PROMPT_LENGTH = 100_000
 #: The most hidden context an inbox request may give its chat (rules and ids, not data).
 MAX_CONTEXT_LENGTH = 20_000
+#: The longest inbox thread key (``C0123:1796145180.024179``); same limit as the inbox.
+MAX_THREAD_KEY = 120
 MAX_TITLE_LENGTH = 60
 #: How long the reader gathers output before sending one event.
 FLUSH_SECONDS = 0.03
@@ -1126,10 +1128,13 @@ class _Chat:
         self, chat_id: str, title: str, session_id: str | None = None, updated: str = "",
         project: str | None = None, outcome: str | None = None, unseen: bool = False,
         context: str = "",
+        thread: str = "",
     ) -> None:
         self.id = chat_id
         #: Rules a tool sent with an inbox request: in the system prompt, never on screen.
         self.context = context
+        #: The inbox conversation this chat carries (a Slack thread): its follow-ups come here.
+        self.thread = thread
         self.title = title
         self.session_id = session_id
         self.updated = updated or _now()
@@ -1655,8 +1660,10 @@ class ClaudeManager:
             if outcome == "denied":
                 outcome = "replied"  # its Allow cards were in memory only
             context = item.get("context") if isinstance(item.get("context"), str) else ""
+            thread = item.get("thread") if isinstance(item.get("thread"), str) else ""
             chats[chat_id] = _Chat(chat_id, clean_title(title) or "Chat", session, updated[:40], project,
-                                   outcome, item.get("unseen") is True, context[:MAX_CONTEXT_LENGTH])
+                                   outcome, item.get("unseen") is True, context[:MAX_CONTEXT_LENGTH],
+                                   thread[:MAX_THREAD_KEY])
         with self._lock:
             self._chats = chats
             self._drop_orphans()
@@ -1670,7 +1677,8 @@ class ClaudeManager:
              **({"project": c.project} if c.project else {}),
              **({"outcome": c.outcome} if c.outcome else {}),
              **({"unseen": True} if c.unseen else {}),
-             **({"context": c.context} if c.context else {})}
+             **({"context": c.context} if c.context else {}),
+             **({"thread": c.thread} if c.thread else {})}
             for c in kept[:MAX_CHATS_KEPT]
         ]
 
@@ -1771,6 +1779,14 @@ class ClaudeManager:
             rows = [c.public() for c in self._chats.values()]
         return sorted(rows, key=lambda r: r["updated"], reverse=True)
 
+    def thread_chat(self, thread: str) -> str | None:
+        """The chat carrying this inbox thread (the newest, if several), or None."""
+        if not thread:
+            return None
+        with self._lock:
+            found = [c for c in self._chats.values() if c.thread == thread]
+        return max(found, key=lambda c: c.updated).id if found else None
+
     def _chat(self, chat_id: Any) -> _Chat:
         with self._lock:
             chat = self._chats.get(chat_id) if isinstance(chat_id, str) else None
@@ -1790,12 +1806,16 @@ class ClaudeManager:
         phi_notes: bool = False,
         project_id: Any = None,
         context: str = "",
+        thread: str = "",
     ) -> dict[str, Any]:
         """Send a message in a chat (``None`` starts a new one) and start the reply.
 
         ``project_id`` puts a new chat in that project; a chat that already
         exists keeps the project it has.  ``context`` (inbox requests only) is
-        kept with a new chat and added to its system prompt on every turn.  A slash command that needs Claude Code's own screen (:data:`TERMINAL_COMMANDS`)
+        kept with the chat and added to its system prompt on every turn; a
+        follow-up's context replaces the earlier one (new asker, new message
+        ids).  ``thread`` (inbox requests only) marks a new chat as that
+        conversation's, so :meth:`thread_chat` finds it.  A slash command that needs Claude Code's own screen (:data:`TERMINAL_COMMANDS`)
         opens a terminal window instead and returns ``{"terminal": command}``;
         the chat is left as it was.
         """
@@ -1807,6 +1827,8 @@ class ClaudeManager:
             raise ClaudeError("invalid_input", "That message is too long.")
         if not isinstance(context, str) or len(context) > MAX_CONTEXT_LENGTH:
             raise ClaudeError("invalid_input", "That request's context is too long.")
+        if not isinstance(thread, str) or len(thread) > MAX_THREAD_KEY:
+            raise ClaudeError("invalid_input", "That request's thread key is too long.")
         exe = self._find()
         if not exe:
             raise ClaudeError("no_claude", "Claude Code was not found on this PC. Install it, then try again.")
@@ -1832,8 +1854,10 @@ class ClaudeManager:
                 raise ClaudeError("too_many", f"Up to {MAX_RUNNING} replies can run at once. Wait for one to finish.")
             if chat is None:
                 chat = _Chat(secrets.token_hex(16), clean_title(text) or "Chat", project=project_id,
-                             context=context.strip())
+                             context=context.strip(), thread=thread.strip())
                 self._chats[chat.id] = chat
+            elif context.strip():
+                chat.context = context.strip()  # a follow-up: its asker and ids win
             chat.denials = {}
             chat.opts = {"cwd": cwd, "encrypted_dir": encrypted_dir, "notes_root": notes_root,
                          "phi_notes": phi_notes}

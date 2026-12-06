@@ -61,7 +61,7 @@ from vaultnotes.links import LinkIndex, count_links, rename_links
 from vaultnotes.models import Note
 from vaultnotes.claude_chat import ClaudeError, ClaudeManager, default_queue_root
 from vaultnotes.claude_map import Book
-from vaultnotes.claude_inbox import InboxReject, InboxRetry, InboxWatcher, default_inbox_root
+from vaultnotes.claude_inbox import InboxBusy, InboxReject, InboxRetry, InboxWatcher, default_inbox_root
 from vaultnotes.claude_paste import PasteError, save_image
 from vaultnotes.mcp_server import McpServer
 from vaultnotes.text_editor import TEXT_FILE_TYPES, ChatFileLinks, EditorError, EditorFiles
@@ -2853,36 +2853,45 @@ class Api:
         """Start looking at the inbox folder (the app calls this once its window exists)."""
         self.claude_inbox.start()
 
-    def _claude_inbox_deliver(self, project_name: str, text: str, context: str = "") -> None:
+    def _claude_inbox_deliver(self, project_name: str, text: str, context: str = "", thread: str = "") -> None:
         """Start a new chat for an inbox request, in the project of that name.
 
         ``text`` is the chat's first message; ``context`` (the requesting tool's
         rules and ids) stays out of the window, in that chat's system prompt.
-        The project is made when it is missing.  Raises :class:`InboxRetry`
-        while the request cannot start (Claude space off, too many replies),
+        A request whose ``thread`` already has a chat continues that chat
+        instead (a follow-up in the same Slack thread), wherever it now sits.
+        The project is made when it is missing.  Raises :class:`InboxBusy`
+        while the thread's chat is still replying, :class:`InboxRetry` while
+        the request cannot start (Claude space off, too many replies),
         :class:`InboxReject` when it never can.
         """
         with self._calls:
             if self._claude_settings().get("enabled") is not True:
                 raise InboxRetry
+            chat_id = self.claude.thread_chat(thread)
             wanted = project_name.casefold()
             project = next((p for p in self.claude.projects() if p["name"].casefold() == wanted), None)
             try:
                 if project is None:
                     project = self.claude.save_project(None, project_name, "")
-                result = self.claude.send(None, text, **self._claude_paths(),
-                                          phi_notes=self._vertex_status()["ready"], project_id=project["id"],
-                                          context=context)
+                result = self.claude.send(chat_id, text, **self._claude_paths(),
+                                          phi_notes=self._vertex_status()["ready"],
+                                          project_id=None if chat_id else project["id"],
+                                          context=context, thread=thread)
             except ClaudeError as exc:
+                if exc.code == "busy" or (chat_id and exc.code == "not_found"):
+                    raise InboxBusy from exc  # replying, or just removed: the next look sorts it out
                 if exc.code in ("too_many", "no_claude", "no_folder"):
                     raise InboxRetry from exc
                 raise InboxReject from exc
         chat = result.get("chat") or {}
         # The page adds the chat to its list, says where it came from, and draws
-        # the request as the chat's first message (no history file exists yet).
+        # the request as the chat's first message (no history file exists yet),
+        # or, for a follow-up, as the next message of the chat it already has.
         self._emit("claude_event", {"chat": chat.get("id"), "kind": "inbox", "text": text,
                                     "title": chat.get("title"), "project": project["name"],
-                                    "project_id": project["id"]})
+                                    "project_id": chat.get("project") or project["id"],
+                                    "followup": bool(chat_id)})
 
     @bridge_method
     def claude_map(self) -> dict[str, Any]:
