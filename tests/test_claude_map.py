@@ -166,6 +166,45 @@ def test_damaged_book_file_is_ignored(tmp_path: Path) -> None:
     assert Book(path).rate("x") == DEFAULT_RATE
 
 
+# -- background agents and costs that add up over a process ------------------
+def task(subtype: str, task_id: str, **fields: Any) -> dict[str, Any]:
+    return {"type": "system", "subtype": subtype, "task_id": task_id, "session_id": SESSION, **fields}
+
+
+def test_a_background_agent_runs_until_its_task_ends_not_its_tool_result() -> None:
+    run = LiveRun("c1", "t", None, "hi", Book())
+    run.feed(main_msg("m1", USAGE, tool("a1", "Agent", description="Check", subagent_type="log-analyst")))
+    run.feed(task("task_started", "k1", tool_use_id="a1", description="Check", is_backgrounded=True))
+    run.feed(result_for("a1"))  # "Async agent launched"
+    assert run.running_agents() == 1
+    run.feed(task("task_progress", "k1", description="Querying   App Insights", usage={"tool_uses": 4}))
+    [agent] = run.snapshot()["agents"]
+    assert agent["now"] == "Querying App Insights" and agent["steps"] == 4 and not agent["done"]
+    run.feed(task("task_notification", "k1", status="completed"))
+    assert run.running_agents() == 0 and run.snapshot()["agents"][0]["ok"]
+
+
+def test_a_background_command_is_a_crew_member_too() -> None:
+    run = LiveRun("c1", "t", None, "hi", Book())
+    run.feed(task("task_started", "b1", description="npm test", task_type="local_bash"))
+    run.feed(task("task_updated", "b1", patch={"status": "failed"}))
+    [agent] = run.snapshot()["agents"]
+    assert agent["kind"] == "command" and agent["done"] and not agent["ok"]
+    assert not run.feed(task("task_progress", "unknown"))
+
+
+def test_cost_is_measured_from_the_process_total_at_the_start() -> None:
+    """total_cost_usd adds up over one process's replies; a later reply counts only its part."""
+    run = LiveRun("c1", "t", None, "hi", Book(), cost_base=0.079)
+    run.feed(main_msg("m1", USAGE))
+    run.feed({**RESULT, "total_cost_usd": 0.169})
+    assert run.snapshot()["cost"] == pytest.approx(0.09) and run.snapshot()["cost_exact"]
+    run.feed(main_msg("m2", {"input_tokens": 1000}))  # Claude goes on after an agent finished
+    snap = run.snapshot()
+    learned = run.book.rate("claude-opus-5-5")  # taught by RESULT's modelUsage
+    assert snap["cost"] == pytest.approx(0.09 + 1000 * learned, abs=1e-4) and not snap["cost_exact"]
+
+
 # -- through the manager ---------------------------------------------------
 def test_manager_pulses_the_map_and_keeps_recent(tmp_path: Path) -> None:
     pulses: list[dict[str, Any]] = []

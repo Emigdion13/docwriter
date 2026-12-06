@@ -255,8 +255,9 @@ class Orb {
     const live = isLive(run.status);
     const crew = [{
       id: '__main', lead: true, label: 'Claude', kind: modelName(run.model),
-      tool: run.tool, done: !live, ok: run.status !== 'failed', steps: run.tools
-    }, ...(run.agents || []).map(a => ({ ...a, label: a.kind, kind: a.label }))];
+      tool: run.tool, done: !live, ok: run.status !== 'failed', steps: run.tools,
+      waiting: live && run.waiting
+    },...(run.agents || []).map(a => ({ ...a, label: a.kind, kind: a.now || a.label }))];
     const keep = new Set();
     for (const m of crew) {
       keep.add(m.id);
@@ -270,7 +271,10 @@ class Orb {
         this.figs.set(m.id, fig);
         requestAnimationFrame(() => fig.classList.add('in'));
       }
-      const look = m.done ? { i: m.ok === false ? 'alert' : 'check', w: m.ok === false ? 'failed' : 'done' } : toolLook(m.tool?.name);
+      const look = m.done ? { i: m.ok === false ? 'alert' : 'check', w: m.ok === false ? 'failed' : 'done' }
+        : m.waiting ? { i: 'clock', w: 'waiting' }
+          : !m.tool && m.now ? { i: 'bot', w: 'working' }
+            : toolLook(m.tool?.name);
       fig.classList.toggle('is-done', !!m.done);
       fig.classList.toggle('is-idle', !m.done && !m.tool);
       fig.classList.toggle('is-bad', !!m.done && m.ok === false);
@@ -278,7 +282,8 @@ class Orb {
       fig.querySelector('.fb-w').textContent = look.w;
       fig.querySelector('.fig-bubble').title = m.tool?.summary || '';
       fig.querySelector('.fig-name').textContent = m.label;
-      fig.querySelector('.fig-sub').textContent = m.lead ? (m.tool?.summary || (m.done ? '' : 'thinking…')) : m.kind;
+      fig.querySelector('.fig-sub').textContent = m.lead
+        ? (m.waiting ? 'waiting for agents…' : m.tool?.summary || (m.done ? '' : 'thinking…')) : m.kind;
       fig.title = m.lead ? (m.tool?.summary || '') : `${m.kind}${m.tool?.summary ? ` — ${m.tool.summary}` : ''}`;
     }
     for (const [id, fig] of this.figs) {
