@@ -59,7 +59,8 @@ from vaultnotes.events import emit_event
 from vaultnotes.frontmatter import is_important, set_important, set_tags
 from vaultnotes.links import LinkIndex, count_links, rename_links
 from vaultnotes.models import Note
-from vaultnotes.claude_chat import ClaudeError, ClaudeManager
+from vaultnotes.claude_chat import ClaudeError, ClaudeManager, default_queue_root
+from vaultnotes.claude_map import Book
 from vaultnotes.mcp_server import McpServer
 from vaultnotes.text_editor import TEXT_FILE_TYPES, ChatFileLinks, EditorError, EditorFiles
 from vaultnotes.render import render_markdown, render_preview, toggle_task
@@ -305,6 +306,10 @@ class Api:
         self.claude = ClaudeManager(
             emit=lambda name, data: self._emit(name, data),
             on_change=self._claude_chats_changed,
+            # The Map space: live runs go to the page; learned rates and today's totals
+            # (numbers only) sit next to the queue folders on this PC.
+            on_map=lambda run: self._emit("claude_map", run),
+            map_book=Book(default_queue_root().parent / "claude-map.json"),
         )
         # Projects first: a chat whose project is missing is loaded as an ordinary chat.
         self.claude.load_projects(self._claude_settings().get("projects"))
@@ -2837,6 +2842,14 @@ class Api:
         return {"ok": True, **self.claude.send(chat_id, text, **self._claude_paths(),
                                                phi_notes=self._vertex_status()["ready"],
                                                project_id=project_id)}
+
+    @bridge_method
+    def claude_map(self) -> dict[str, Any]:
+        """The Map space: replies running now, recent ones and today's totals.
+
+        Live changes arrive as ``claude_map`` events; this is the picture to start from.
+        """
+        return self.claude.map_state()
 
     @bridge_method
     def claude_project_save(self, project_id: str | None, name: str, instructions: str) -> dict[str, Any]:

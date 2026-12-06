@@ -53,6 +53,7 @@ from pathlib import Path, PurePath
 from typing import Any, Callable, Iterable
 
 from vaultnotes import claude_permit, claude_queue
+from vaultnotes.claude_map import RECENT, Book, LiveRun
 
 #: Chats kept in settings.json, newest first.
 MAX_CHATS_KEPT = 60
@@ -67,6 +68,10 @@ MAX_PROMPT_LENGTH = 100_000
 MAX_TITLE_LENGTH = 60
 #: How long the reader gathers output before sending one event.
 FLUSH_SECONDS = 0.03
+#: The Map space hears about a running reply at most this often.
+PULSE_SECONDS = 0.5
+#: A finished reply stays on the Map this long (the page fades it out).
+MAP_LINGER_SECONDS = 45.0
 #: Longest one-line summary of a tool call, and longest result preview.
 MAX_SUMMARY_LENGTH = 300
 MAX_PREVIEW_LENGTH = 800
@@ -987,9 +992,12 @@ class _Turn:
     """One ``claude -p`` process: a reader for its output, a sender for the page."""
 
     def __init__(
-        self, manager: "ClaudeManager", chat: _Chat, process: Any, kill: Callable[[Any], None]
+        self, manager: "ClaudeManager", chat: _Chat, process: Any, kill: Callable[[Any], None],
+        run: LiveRun | None = None,
     ) -> None:
         self.manager = manager
+        #: What the Map space draws for this reply.
+        self.run = run
         self.chat = chat
         self.process = process
         self._kill = kill
@@ -1039,6 +1047,8 @@ class _Turn:
                     continue
                 for event in self.translator.feed(obj):
                     self._push(event)
+                if self.run is not None:
+                    self.manager._map_feed(self.run, obj)
         except Exception:  # noqa: BLE001 - a broken pipe ends the turn
             pass
         code = None
@@ -1080,6 +1090,8 @@ class _Turn:
                 finished = event["kind"] == "done"
                 if finished:
                     event = self.manager._turn_done(self, event)
+                    if self.run is not None:
+                        self.manager._map_finish(self.run, self.chat)
                 self.manager._emit("claude_event", {"chat": self.chat.id, **event})
                 if event["kind"] == "tool_result":
                     # The queue hook runs before the result is printed.
@@ -1156,8 +1168,16 @@ class ClaudeManager:
         permit_root: Path | None = None,
         permit_timeout: float = PERMIT_TIMEOUT_SECONDS,
         settings_root: Path | None = None,
+        on_map: Callable[[dict[str, Any]], None] | None = None,
+        map_book: Book | None = None,
     ) -> None:
         self._emit = emit
+        #: The Map space: told about each running reply (see :mod:`vaultnotes.claude_map`).
+        self._on_map = on_map
+        self.book = map_book or Book()
+        self._map_lock = threading.Lock()
+        self._runs: dict[str, LiveRun] = {}
+        self._recent: list[dict[str, Any]] = []
         #: One folder per chat holds its queued messages (see :mod:`vaultnotes.claude_queue`).
         self.queue_root = queue_root or default_queue_root()
         #: One folder per chat holds its permission questions (see :mod:`vaultnotes.claude_permit`).
@@ -1456,7 +1476,12 @@ class ClaudeManager:
         except Exception:  # noqa: BLE001 - the reader reports why it ended
             pass
         chat.updated = _now()
-        chat.turn = _Turn(self, chat, process, self._kill)
+        project = self._projects.get(chat.project) if chat.project else None
+        run = LiveRun(chat.id, chat.title, project.name if project else None, text, self.book)
+        with self._map_lock:
+            self._runs[chat.id] = run
+        chat.turn = _Turn(self, chat, process, self._kill, run=run)
+        self._map_pulse(run, force=True)
         return chat
 
     def _turn_done(self, turn: _Turn, event: dict[str, Any]) -> dict[str, Any]:
@@ -1499,6 +1524,58 @@ class ClaudeManager:
             if gone:
                 self._chats.pop(chat.id, None)  # it never got going: the page keeps its draft
         return {**event, "denials": cards, "gone": gone, "asks_gone": asks_gone}
+
+    # -- the Map space -----------------------------------------------
+    def _map_status(self, run: LiveRun) -> str:
+        chat = self._chats.get(run.chat)
+        return chat.status() if chat is not None and chat.turn is not None else "working"
+
+    def _map_feed(self, run: LiveRun, obj: Any) -> None:
+        with self._map_lock:
+            changed = run.feed(obj)
+        if changed:
+            self._map_pulse(run)
+
+    def _map_pulse(self, run: LiveRun, force: bool = False) -> None:
+        """Tell the page about ``run``: at most every :data:`PULSE_SECONDS`, the last word always."""
+        if self._on_map is None:
+            return
+        with self._map_lock:
+            wait = run.last_pulse + PULSE_SECONDS - time.monotonic()
+            if wait > 0 and not force:
+                if not run.pulse_due:
+                    run.pulse_due = True
+                    timer = threading.Timer(wait, self._map_pulse, (run, True))
+                    timer.daemon = True
+                    timer.start()
+                return
+            run.pulse_due = False
+            run.last_pulse = time.monotonic()
+            snapshot = run.snapshot(self._map_status(run))
+        try:
+            self._on_map(snapshot)
+        except Exception:  # noqa: BLE001 - the Map is a nicety; never break a reply over it
+            pass
+
+    def _map_finish(self, run: LiveRun, chat: _Chat) -> None:
+        with self._map_lock:
+            run.finish(chat.outcome or "failed")
+            snapshot = run.snapshot()
+            self._recent = ([{k: snapshot[k] for k in ("chat", "title", "project", "origin", "status", "cost",
+                                                       "cost_exact", "elapsed_ms", "ended", "model")}]
+                            + self._recent)[:RECENT]
+        self._map_pulse(run, force=True)
+
+    def map_state(self) -> dict[str, Any]:
+        """Everything the Map space draws: live runs, recent ones, today's totals."""
+        now = time.time()
+        with self._map_lock:
+            for chat_id, run in list(self._runs.items()):
+                if run.ended is not None and now - run.ended > MAP_LINGER_SECONDS:
+                    del self._runs[chat_id]
+            runs = [run.snapshot(self._map_status(run)) for run in self._runs.values()]
+            recent = [dict(item) for item in self._recent]
+        return {"runs": runs, "recent": recent, "today": self.book.today(), "now": int(now * 1000)}
 
     # -- permission pop-ups ------------------------------------------
     def _permit_folder(self, chat: _Chat) -> Path:
