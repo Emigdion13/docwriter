@@ -10,6 +10,7 @@ import './styles/base.css';
 import './styles/components.css';
 import './styles/preview.css';
 import './styles/claude.css';
+import './styles/map.css';
 import './styles/editor.css';
 
 // Bridge & Services
@@ -54,6 +55,7 @@ import { createCommandList } from './ui/commandList.js';
 import { createTextEditor } from './ui/textEditor.js';
 import { createClaudeView } from './ui/claudeView.js';
 import { createClaudeList } from './ui/claudeList.js';
+import { createMapView } from './ui/mapView.js';
 import { createSqlView } from './ui/sqlView.js';
 import { createVtList } from './ui/vtList.js';
 import { createSqlList } from './ui/sqlList.js';
@@ -94,6 +96,7 @@ const state = {
   panelsCollapsed: false, // Spaces and the note list hidden, the note gets the width
   terminalMode: false,  // the CMD space is showing instead of a note space
   claudeMode: false,    // the Claude space (a chat with Claude Code) is showing
+  mapMode: false,       // the Map space (live dashboard of Claude at work) is showing
   sqlMode: false,       // the SQL space is showing instead of a note space
   vtMode: false,        // the SQL - VT space (virtual tables) is showing
   textMode: false,      // the Editor space (text files in tabs) is showing
@@ -143,6 +146,7 @@ let terminalView = null;
 let textEditor = null;
 let claudeView = null;
 let claudeList = null;
+let mapView = null;
 let commandList = null;
 let sqlView = null;
 let vtView = null;
@@ -581,6 +585,7 @@ async function enterClaudeMode() {
   leaveSqlMode();
   leaveVtMode();
   leaveTextMode();
+  leaveMapMode();
   if (!state.claudeMode) {
     state.claudeMode = true;
     document.getElementById('app')?.classList.add('claude-mode');
@@ -620,6 +625,44 @@ async function disableClaude() {
 }
 
 /* =================================================================
+   The Map space: a live dashboard of the Claude space's replies (and
+   Juno's Slack asks).  Read-only; its orbs also float over other spaces.
+   ================================================================= */
+
+function mapEntrySub(m = mapView?.getState()) {
+  if (!m?.live) return 'Live dashboard';
+  if (m.ask) return 'Needs you';
+  return `${m.live} live · ${m.cost < 0.01 ? '<$0.01' : `~$${m.cost.toFixed(2)}`}`;
+}
+
+async function enterMapMode() {
+  if (!(await flushSave())) return;
+  leaveTerminalMode();
+  leaveClaudeMode();
+  leaveSqlMode();
+  leaveVtMode();
+  leaveTextMode();
+  if (!state.mapMode) {
+    state.mapMode = true;
+    document.getElementById('app')?.classList.add('map-mode');
+    setAccentColor('--claude');
+    setToolEntry('map', { active: true });
+    const ws = document.getElementById('workspace');
+    if (ws) replay(ws, 'swap');
+  }
+  await mapView.show();
+}
+
+function leaveMapMode() {
+  if (!state.mapMode) return;
+  state.mapMode = false;
+  mapView.hide();
+  document.getElementById('app')?.classList.remove('map-mode');
+  setToolEntry('map', { active: false });
+  setAccentColor(getActiveSpace()?.colorVar || '--accent');
+}
+
+/* =================================================================
    The CMD space: a shell instead of notes.  It is not one of state.spaces,
    so everything built around note spaces (links, graph, backup, notes.py)
    never sees it.
@@ -634,6 +677,7 @@ function cmdEntrySub(t = terminalView?.getState()) {
 async function enterTerminalMode() {
   if (!(await flushSave())) return;
   leaveClaudeMode();
+  leaveMapMode();
   leaveSqlMode();
   leaveVtMode();
   leaveTextMode();
@@ -700,6 +744,7 @@ async function enterTextMode() {
   if (!(await flushSave())) return;
   leaveTerminalMode();
   leaveClaudeMode();
+  leaveMapMode();
   leaveSqlMode();
   leaveVtMode();
   if (!state.textMode) {
@@ -739,6 +784,7 @@ async function enterSqlMode() {
   if (!(await flushSave())) return;
   leaveTerminalMode();
   leaveClaudeMode();
+  leaveMapMode();
   leaveVtMode();
   leaveTextMode();
   if (!state.sqlMode) {
@@ -810,6 +856,7 @@ async function enterVtMode() {
   if (!(await flushSave())) return;
   leaveTerminalMode();
   leaveClaudeMode();
+  leaveMapMode();
   leaveSqlMode();
   leaveTextMode();
   if (!state.vtMode) {
@@ -947,6 +994,7 @@ async function selectSpace(spaceId, targetNoteId = null, animate = true) {
   if (!(await flushSave())) return;
   leaveTerminalMode();
   leaveClaudeMode();
+  leaveMapMode();
   leaveSqlMode();
   leaveVtMode();
   leaveTextMode();
@@ -995,6 +1043,7 @@ async function openNote(noteId) {
   if (!(await flushSave())) return;
   leaveTerminalMode();
   leaveClaudeMode();
+  leaveMapMode();
   leaveSqlMode();
   leaveVtMode();
   leaveTextMode();
@@ -2061,14 +2110,14 @@ async function saveBackupSettings(changes) {
 
 async function getPaletteCommands() {
   const space = getActiveSpace();
-  const hasOpenNote = !!state.currentNote && !space?.locked && !state.trashMode && !state.terminalMode && !state.claudeMode && !state.sqlMode && !state.vtMode && !state.textMode;
+  const hasOpenNote = !!state.currentNote && !space?.locked && !state.trashMode && !state.terminalMode && !state.claudeMode && !state.mapMode && !state.sqlMode && !state.vtMode && !state.textMode;
   const cl = claudeView?.getState() || { enabled: false, available: true, chats: [], running: 0 };
   const vq = vtView?.getState() || { enabled: false, tables: [], active: null };
   const term = terminalView?.getState() || { enabled: false, shells: [], favorites: [] };
   const sq = sqlView?.getState() || { enabled: false, connections: [], tabs: 0, active: null };
   const commands = [
     { label: 'New note', hint: 'Ctrl N', icon: 'plus', run: () => createNote() },
-    (state.terminalMode || state.claudeMode || state.sqlMode || state.vtMode || state.textMode)
+    (state.terminalMode || state.claudeMode || state.mapMode || state.sqlMode || state.vtMode || state.textMode)
       ? { label: `Back to ${space?.name || 'notes'}`, icon: spaceIcon(space), colorVar: space?.colorVar, run: () => selectSpace(state.currentSpaceId) }
       : { label: 'Open CMD', sub: term.enabled ? term.shellName : 'off until you turn it on', icon: 'terminal', colorVar: '--cmd', run: () => enterTerminalMode() },
     ...(!state.textMode ? [
@@ -2078,6 +2127,9 @@ async function getPaletteCommands() {
     { label: 'Editor: Open file…', hint: state.textMode ? 'Ctrl O' : undefined, icon: 'folder', colorVar: '--editor', run: async () => { await enterTextMode(); await textEditor.open(); } },
     ...(!state.claudeMode ? [
       { label: 'Open Claude', sub: cl.enabled ? claudeEntrySub(cl) : 'off until you turn it on', icon: 'sparkle', colorVar: '--claude', run: () => enterClaudeMode() }
+    ] : []),
+    ...(!state.mapMode ? [
+      { label: 'Open Map', sub: mapEntrySub(), icon: 'map', colorVar: '--claude', run: () => enterMapMode() }
     ] : []),
     ...(cl.enabled ? [
       { label: 'Claude: New chat', hint: state.claudeMode ? 'Ctrl Shift T' : undefined, icon: 'plus', colorVar: '--claude', run: async () => { await enterClaudeMode(); claudeView.newChat(); } },
@@ -2405,7 +2457,7 @@ function setupShortcuts() {
       if (e.target?.closest?.('.ws-editor')) return;
     }
     // Keys about the open note do nothing while the CMD or SQL space shows.
-    if ((state.terminalMode || state.claudeMode || state.sqlMode || state.vtMode || state.textMode) && mod && ['n', 'd', 's', 'e'].includes(key)) {
+    if ((state.terminalMode || state.claudeMode || state.mapMode || state.sqlMode || state.vtMode || state.textMode) && mod && ['n', 'd', 's', 'e'].includes(key)) {
       e.preventDefault();
       return;
     }
@@ -2638,6 +2690,7 @@ async function init() {
     onSelectSpace: (id) => (id === 'cmd' ? enterTerminalMode()
       : id === 'editor' ? enterTextMode()
       : id === 'claude' ? enterClaudeMode()
+      : id === 'map' ? enterMapMode()
         : id === 'sql' ? enterSqlMode()
           : id === 'vt' ? enterVtMode()
             : selectSpace(id)),
@@ -2744,6 +2797,16 @@ async function init() {
   });
   document.getElementById('workspace')?.appendChild(claudeView.element);
   await claudeView.refresh();
+
+  // The Map space: the dashboard sits in the workspace; its floating orbs
+  // sit over every space (hidden while the Map itself shows).
+  mapView = createMapView({
+    onOpenChat: async (id) => { await enterClaudeMode(); await claudeView.openChat(id); },
+    onStateChanged: (m) => setToolEntry('map', { sub: mapEntrySub(m) })
+  });
+  document.getElementById('workspace')?.appendChild(mapView.element);
+  document.body.appendChild(mapView.floatElement);
+  await mapView.refresh();
 
   // The SQL space: its connections share the note list's column too, and
   // the query tabs sit in the workspace; CSS shows them only in SQL mode.

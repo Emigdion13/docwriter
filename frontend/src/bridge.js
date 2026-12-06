@@ -462,6 +462,74 @@ function mockMcpState() {
   };
 }
 
+/* The browser preview's Map: two made-up runs that keep working, one with a
+   Slack asker; the code-tracer run ends after ~25 s to show Done and the fade. */
+const mockMap = { runs: null, timer: null };
+const MOCK_TOOLS = [
+  ['Grep', 'pattern: RetryHandler'], ['Read', 'EpicHandler/Fhir/Client.cs'], ['Bash', 'git log origin/production'],
+  ['mcp__plugin_slack_slack__slack_read_thread', '#support thread'], ['mcp__atlassian__getJiraIssue', 'DATAINGEST-1234'],
+  ['Glob', '**/*.tf'], ['WebFetch', 'learn.microsoft.com'], [null, '']
+];
+
+function mockMapRun(id, title, project, origin, agents, ago) {
+  return {
+    chat: id, title, project, origin, status: 'working', started: Date.now() - ago, ended: null, elapsed_ms: ago,
+    model: 'claude-opus-5-5', cost: 0.18, cost_exact: false,
+    tokens: { input: 1200, output: 5400, cache_read: 210000, cache_write: 38000 },
+    context: { used: 61000, window: 1000000 }, tool: { name: 'Grep', summary: 'pattern: RetryHandler' }, tools: 6,
+    trail: ['Read', 'Grep', 'Agent', 'Agent', 'Read', 'Grep'],
+    agents: agents.map((a, i) => ({ id: `${id}-a${i}`, kind: a[0], label: a[1], tool: null, steps: 1, done: false, ok: true, ms: 0 }))
+  };
+}
+
+function mockMapState() {
+  if (!mockMap.runs) {
+    mockMap.runs = [
+      mockMapRun('mock-juno', 'Why did PA 4417 not get its Epic notes?', 'Support',
+        { who: 'Ana Ruiz', where: '#cs-escalations', via: 'slack' },
+        [['code-tracer', 'Trace the DocumentReference filter'], ['log-analyst', 'Nightly job runs Dec 1-4'], ['db-sampler', 'Sample URMC PAs']], 95_000),
+      mockMapRun('mock-you', 'Map space: live dashboard', 'Self Improvement',
+        { who: 'You', where: 'VaultNotes chat', via: 'app' }, [['Explore', 'Find the sidebar code']], 41_000)
+    ];
+    const born = Date.now();
+    mockMap.timer = setInterval(() => {
+      for (const r of mockMap.runs) {
+        if (r.status !== 'working') continue;
+        const pick = () => MOCK_TOOLS[Math.floor(Math.random() * MOCK_TOOLS.length)];
+        const [name, summary] = pick();
+        r.tool = name ? { name, summary } : null;
+        if (name) { r.tools += 1; r.trail = [...r.trail, name].slice(-8); }
+        r.agents.forEach(a => {
+          if (a.done) return;
+          const [n, s] = pick();
+          a.tool = n ? { name: n, summary: s } : null;
+          a.steps += 1;
+        });
+        r.elapsed_ms = Date.now() - r.started;
+        r.cost += 0.004 + Math.random() * 0.01;
+        r.context.used += Math.floor(Math.random() * 9000);
+        r.tokens.output += 300;
+        if (r.chat === 'mock-juno' && Date.now() - born > 12_000 && !r.agents[0].done) r.agents[0].done = true;
+        if (r.chat === 'mock-juno' && Date.now() - born > 25_000) {
+          r.status = 'posted'; r.ended = Date.now(); r.cost_exact = true; r.tool = null;
+          r.agents.forEach(a => { a.done = true; a.tool = null; });
+        }
+        events.emit('claude_map', JSON.parse(JSON.stringify(r)));
+      }
+    }, 1600);
+  }
+  return {
+    runs: JSON.parse(JSON.stringify(mockMap.runs)),
+    recent: [
+      { chat: 'mock-r1', title: 'DATAINGEST-3696 — App Insights MFA fallback', project: 'Support', origin: { who: 'You', where: 'VaultNotes chat', via: 'app' }, status: 'replied', cost: 1.42, cost_exact: true, elapsed_ms: 412000, ended: Date.now() - 1_900_000, model: 'claude-opus-5-5' },
+      { chat: 'mock-r2', title: 'Add provider for OFC', project: 'Support', origin: { who: 'Tim', where: '#dataingest', via: 'slack' }, status: 'posted', cost: 0.63, cost_exact: true, elapsed_ms: 188000, ended: Date.now() - 5_400_000, model: 'claude-opus-5-5' },
+      { chat: 'mock-r3', title: 'Review PR 412', project: null, origin: { who: 'You', where: 'VaultNotes chat', via: 'app' }, status: 'failed', cost: 0.09, cost_exact: true, elapsed_ms: 32000, ended: Date.now() - 9_000_000, model: 'claude-sonnet-5-5' }
+    ],
+    today: { date: '2026-12-05', runs: 7, cost: 6.84, ms: 2_460_000 },
+    now: Date.now()
+  };
+}
+
 function mockClaudeReply(chatId, text, retry = false) {
   const chat = mockClaude.chats.find(c => c.id === chatId);
   const say = (kind, extra, ms) => setTimeout(() => events.emit('claude_event', { chat: chatId, kind, ...extra }), ms);
@@ -1269,6 +1337,14 @@ export const bridge = {
     const api = await waitForBridge();
     if (api?.claude_history) return await api.claude_history(chat_id);
     return { ok: true, events: [] };
+  },
+
+  /** The Map space: running replies, recent ones and today's totals.  Live
+      changes arrive as claude_map events. */
+  async claude_map() {
+    const api = await waitForBridge();
+    if (api?.claude_map) return await api.claude_map();
+    return mockMapState();
   },
 
   /** project_id null creates a project; otherwise its name and instructions change. */

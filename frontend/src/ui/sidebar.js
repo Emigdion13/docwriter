@@ -92,6 +92,7 @@ export function createSidebar({ onSelectSpace, onNewVault, onSyncDrive, onOpenDr
    highlighted. */
 const tools = {
   claude: { name: 'Claude', icon: 'sparkle', colorVar: '--claude', active: false, sub: 'Off' },
+  map: { name: 'Map', icon: 'map', colorVar: '--claude', active: false, sub: 'Live dashboard' },
   cmd: { name: 'CMD', icon: 'terminal', colorVar: '--cmd', active: false, sub: 'Off' },
   editor: { name: 'Editor', icon: 'edit', colorVar: '--editor', active: false, sub: 'Text files' },
   sql: { name: 'SQL', icon: 'database', colorVar: '--sql', active: false, sub: 'Off' },
