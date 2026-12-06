@@ -115,6 +115,7 @@ def main(dev: bool = False) -> None:
         expose_bridge(window, api)
         hold_close_until_saved(window, api)
         api.set_window(window)
+        api.start_claude_inbox()
         try:
             webview.start(debug=dev, private_mode=True)
         except Exception as e:

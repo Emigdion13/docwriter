@@ -916,6 +916,12 @@ export function createClaudeView({ onStateChanged, notify, onOpenFile }) {
     // ...and the chat list shows the chat as waiting for the user meanwhile.
     if (ev.kind === 'permission') { enqueueAsk(ev); refreshChats(); return; }
     if (ev.kind === 'permission_done') { dropAsks(ev.ids); refreshChats(); return; }
+    // A tool on this PC (juno-watch) started a chat: list it and say so.
+    if (ev.kind === 'inbox') {
+      refreshChats();
+      notify?.(`New request in ${ev.project || 'a project'}: ${ev.title || 'chat'}`);
+      return;
+    }
     if (ev.kind === 'done') dropAsks(ev.asks_gone);
     const thread = byChat(ev.chat);
     if (!thread) {
