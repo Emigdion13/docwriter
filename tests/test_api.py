@@ -636,6 +636,7 @@ BRIDGE_SURFACE = [
     "claude_project_delete",
     "claude_set_choice",
     "claude_map",
+    "claude_runs",
     "render_chat",
     # Extra: the Editor space (tests/test_text_editor.py covers what they do).
     "editor_open",

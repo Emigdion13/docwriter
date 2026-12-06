@@ -54,6 +54,7 @@ from typing import Any, Callable, Iterable
 
 from vaultnotes import claude_permit, claude_queue
 from vaultnotes.claude_map import RECENT, Book, LiveRun
+from vaultnotes.claude_runs import MAX_READ, RunLog
 from vaultnotes.claude_paste import default_paste_root, is_pasted
 
 #: Chats kept in settings.json, newest first.
@@ -1193,8 +1194,11 @@ class ClaudeManager:
         on_map: Callable[[dict[str, Any]], None] | None = None,
         map_book: Book | None = None,
         paste_root: Path | None = None,
+        run_log: RunLog | None = None,
     ) -> None:
         self._emit = emit
+        #: The History space: every finished reply (numbers only, see :mod:`vaultnotes.claude_runs`).
+        self.run_log = run_log or RunLog()
         #: Pictures pasted in the composer (see :mod:`vaultnotes.claude_paste`); Claude reads them without a pop-up.
         self.paste_root = paste_root or default_paste_root()
         #: The Map space: told about each running reply (see :mod:`vaultnotes.claude_map`).
@@ -1617,7 +1621,22 @@ class ClaudeManager:
             self._recent = ([{k: snapshot[k] for k in ("chat", "title", "project", "origin", "status", "cost",
                                                        "cost_exact", "elapsed_ms", "ended", "model")}]
                             + self._recent)[:RECENT]
+        self.run_log.add(snapshot)
         self._map_pulse(run, force=True)
+
+    def run_history(self, limit: int = MAX_READ) -> list[dict[str, Any]]:
+        """The History space's rows, newest first, with each chat's title and project name as they are now.
+
+        The log keeps no titles (they may hold PHI); a chat removed since shows no title.
+        """
+        rows = self.run_log.read(limit)
+        with self._lock:
+            names = {p.id: p.name for p in self._projects.values()}
+            now = {c.id: (c.title, names.get(c.project or "")) for c in self._chats.values()}
+        for row in rows:
+            title, project = now.get(row["chat"], (None, row.get("project")))
+            row["title"], row["project"] = title, project
+        return rows
 
     def map_state(self) -> dict[str, Any]:
         """Everything the Map space draws: live runs, recent ones, today's totals."""

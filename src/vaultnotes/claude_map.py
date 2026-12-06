@@ -43,6 +43,7 @@ TASK_ENDED = frozenset({"completed", "failed", "killed", "stopped", "cancelled",
 
 _FROM_RE = re.compile(r"^From:\s*(.+?)(?:\s*\([A-Z0-9]+\))?\s*$", re.M)
 _CHANNEL_RE = re.compile(r"^Channel:\s*(.+?)(?:\s*\([A-Z0-9]+\))?\s*$", re.M)
+_JUNO_RE = re.compile(r"Juno · (.+?) in (#\S+|Slack)[ \t]*(?:\n|$)")
 
 
 def _num(value: Any) -> int:
@@ -85,10 +86,14 @@ def context_tokens(usage: Any) -> int:
 def origin_of(text: Any) -> dict[str, str]:
     """Who asked and from where, from the turn's message.
 
-    juno-watch writes ``From: Name (U123)`` and ``Channel: #name (C123)`` lines
-    into the requests it drops in the inbox; anything else was typed in the app.
+    juno-watch starts its requests with ``Juno · Name in #channel`` (older ones
+    had ``From: Name (U123)`` and ``Channel: #name (C123)`` lines); anything
+    else was typed in the app.
     """
     if isinstance(text, str):
+        juno = _JUNO_RE.match(text)
+        if juno:
+            return {"who": juno.group(1)[:60], "where": juno.group(2)[:60], "via": "slack"}
         asker, channel = _FROM_RE.search(text), _CHANNEL_RE.search(text)
         if asker and channel:
             return {"who": asker.group(1)[:60], "where": channel.group(1)[:60], "via": "slack"}

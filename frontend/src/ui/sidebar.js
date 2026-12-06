@@ -87,12 +87,13 @@ export function createSidebar({ onSelectSpace, onNewVault, onSyncDrive, onOpenDr
   return aside;
 }
 
-/* The tool entries under the note spaces: Claude, CMD, Editor, SQL and SQL - VT.  They are not spaces
+/* The tool entries under the note spaces: Claude, Dashboard, History, CMD, Editor, SQL and SQL - VT.  They are not spaces
    of notes, so each keeps its own state; while one is open no note space is
    highlighted. */
 const tools = {
   claude: { name: 'Claude', icon: 'sparkle', colorVar: '--claude', active: false, sub: 'Off' },
-  map: { name: 'Map', icon: 'map', colorVar: '--claude', active: false, sub: 'Live dashboard' },
+  map: { name: 'Dashboard', icon: 'map', colorVar: '--claude', active: false, sub: 'Live dashboard' },
+  history: { name: 'History', icon: 'clock', colorVar: '--claude', active: false, sub: 'Every finished reply' },
   cmd: { name: 'CMD', icon: 'terminal', colorVar: '--cmd', active: false, sub: 'Off' },
   editor: { name: 'Editor', icon: 'edit', colorVar: '--editor', active: false, sub: 'Text files' },
   sql: { name: 'SQL', icon: 'database', colorVar: '--sql', active: false, sub: 'Off' },
