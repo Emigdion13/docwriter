@@ -54,6 +54,7 @@ from typing import Any, Callable, Iterable
 
 from vaultnotes import claude_permit, claude_queue
 from vaultnotes.claude_map import RECENT, Book, LiveRun
+from vaultnotes.claude_paste import default_paste_root, is_pasted
 
 #: Chats kept in settings.json, newest first.
 MAX_CHATS_KEPT = 60
@@ -207,6 +208,7 @@ def system_prompt(notes_root: Path | str, encrypted_dir: Path | str, phi_notes: 
         f"{phi_rule}"
         "The user may share a SQL result they reviewed for PHI: read it with notes.py results "
         "(it fails when nothing is shared). Summarise findings in notes, but never paste its rows. "
+        "A line like [Image: <path>] in a message is a picture the user pasted: open it with the Read tool. "
         "Keep replies readable in a narrow chat window."
     )
 
@@ -1170,8 +1172,11 @@ class ClaudeManager:
         settings_root: Path | None = None,
         on_map: Callable[[dict[str, Any]], None] | None = None,
         map_book: Book | None = None,
+        paste_root: Path | None = None,
     ) -> None:
         self._emit = emit
+        #: Pictures pasted in the composer (see :mod:`vaultnotes.claude_paste`); Claude reads them without a pop-up.
+        self.paste_root = paste_root or default_paste_root()
         #: The Map space: told about each running reply (see :mod:`vaultnotes.claude_map`).
         self._on_map = on_map
         self.book = map_book or Book()
@@ -1593,6 +1598,8 @@ class ClaudeManager:
             return False, "VaultNotes could not read that request, so it was not allowed."
         if self.encrypted_dir is not None and names_folder(data, self.encrypted_dir, self.cwd):
             return False, "That touches the Encrypted vault, which is always off-limits (it holds PHI)."
+        if name == "Read" and is_pasted(data.get("file_path"), self.paste_root):
+            return True, ""  # a picture the user pasted in this app
         rules = chat.allowed | self.always
         if name in rules or request_rule(request, "exact", self.encrypted_dir) in rules:
             return True, ""

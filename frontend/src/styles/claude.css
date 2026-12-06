@@ -38,7 +38,8 @@
 }
 
 .ws-claude [hidden],
-.claudelist [hidden] {
+.claudelist [hidden],
+.cl-ask-overlay [hidden] {
   display: none !important;
 }
 

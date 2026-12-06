@@ -1314,6 +1314,16 @@ export const bridge = {
     return { ok: true, events: [] };
   },
 
+  /** A picture pasted in the composer (a data: URL); returns the file path the message names. */
+  async claude_paste_image(data) {
+    const api = await waitForBridge();
+    if (api?.claude_paste_image) return await api.claude_paste_image(data);
+    if (!/^data:image\/(png|jpeg|gif|webp);base64,/.test(String(data))) {
+      return { error: 'invalid_input', message: 'Only PNG, JPEG, GIF and WebP pictures can be pasted.' };
+    }
+    return { ok: true, path: `C:\\Users\\you\\AppData\\Local\\VaultNotes\\claude-paste\\paste-mock-${Date.now()}.png` };
+  },
+
   /** The Map space: running replies, recent ones and today's totals.  Live
       changes arrive as claude_map events. */
   async claude_map() {

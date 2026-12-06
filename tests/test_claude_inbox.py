@@ -128,8 +128,11 @@ def test_a_request_starts_a_chat_in_the_named_project(api: Api, monkeypatch: pyt
     call = sent.calls[0]
     assert call["chat_id"] is None and call["project_id"] == support["id"]
     assert call["text"].startswith("Juno · Tim")
+    # The text goes along: the page draws it as the chat's first message.
     assert sent.events == [("claude_event", {"chat": "c" * 32, "kind": "inbox",
-                                             "title": "Juno · Tim: look at this", "project": "Support"})]
+                                             "text": "Juno · Tim: look at this\nmore",
+                                             "title": "Juno · Tim: look at this", "project": "Support",
+                                             "project_id": support["id"]})]
     assert len(api.claude.projects()) == 1  # matched, not duplicated
 
 

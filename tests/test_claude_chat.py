@@ -1510,6 +1510,25 @@ def test_the_encrypted_vault_is_refused_without_asking(tmp_path: Path) -> None:
     h.wait()
 
 
+def test_a_pasted_picture_is_read_without_asking_and_nothing_else_is(tmp_path: Path) -> None:
+    gate = threading.Event()
+    h = Harness(tmp_path, [AskingProcess([message_start()], [result()], gate)])
+    h.manager.paste_root = tmp_path / "paste"
+    chat_id = h.send(None, "look", wait=False)["chat"]["id"]
+    folder = h.permit_root / chat_id
+    pasted = str(tmp_path / "paste" / "paste-20261206-013000-1a2b3c4d.png")
+    thread, box = tool_asks(folder, {"tool_name": "Read", "input": {"file_path": pasted}, "tool_use_id": "t1"})
+    thread.join(3)
+    assert box["answer"] == (True, "")
+    assert "permission" not in h.kinds()
+    # Same name one folder down: not ours, so the user is asked.
+    elsewhere = str(tmp_path / "paste" / "sub" / "paste-20261206-013000-1a2b3c4d.png")
+    tool_asks(folder, {"tool_name": "Read", "input": {"file_path": elsewhere}, "tool_use_id": "t2"})
+    assert first(h, "permission")["tool"] == "Read"
+    gate.set()
+    h.wait()
+
+
 def test_an_open_question_is_refused_when_the_reply_ends(tmp_path: Path) -> None:
     gate = threading.Event()
     h = Harness(tmp_path, [AskingProcess([message_start()], [result()], gate)])
