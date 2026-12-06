@@ -921,7 +921,8 @@ export function createClaudeView({ onStateChanged, notify, onOpenFile }) {
       // Draw it like a chat typed here: the request as the first bubble, then the
       // reply as it streams.  Opening it before Claude Code writes its history
       // file would otherwise show an empty chat.
-      if (!byChat(ev.chat) && typeof ev.text === 'string') {
+      const open = byChat(ev.chat);
+      if (!open && typeof ev.text === 'string') {
         const thread = buildThread(ev.chat, ev.title, ev.project_id || null);
         thread.loaded = true; // drawn live from here: no history replay on top
         addUser(thread, ev.text);
@@ -929,9 +930,20 @@ export function createClaudeView({ onStateChanged, notify, onOpenFile }) {
         setStatus(thread, 'Thinking…');
         for (const kept of early.get(ev.chat) || []) handle(thread, kept);
         early.delete(ev.chat);
+      } else if (open && open.loaded && typeof ev.text === 'string') {
+        // A follow-up in the same Slack thread: the next message of this chat.
+        // (A chat not loaded yet replays its history, follow-up included, when opened.)
+        expireCards(open);
+        addUser(open, ev.text);
+        open.running = true;
+        open.stick = true;
+        setStatus(open, 'Thinking…');
+        paint();
       }
       refreshChats();
-      notify?.(`New request in ${ev.project || 'a project'}: ${ev.title || 'chat'}`);
+      notify?.(ev.followup
+        ? `Follow-up in ${ev.project || 'a project'}: ${ev.title || 'chat'}`
+        : `New request in ${ev.project || 'a project'}: ${ev.title || 'chat'}`);
       return;
     }
     if (ev.kind === 'done') dropAsks(ev.asks_gone);
