@@ -87,6 +87,8 @@ MAX_INSTRUCTIONS_LENGTH = 8_000
 MAX_RUNNING = 4
 #: The most text one message may hold (a pasted log is fine, a book is not).
 MAX_PROMPT_LENGTH = 100_000
+#: The most hidden context an inbox request may give its chat (rules and ids, not data).
+MAX_CONTEXT_LENGTH = 20_000
 MAX_TITLE_LENGTH = 60
 #: How long the reader gathers output before sending one event.
 FLUSH_SECONDS = 0.03
@@ -266,6 +268,16 @@ def project_prompt(name: str, instructions: str) -> str:
             f"<project_instructions>\n{instructions.strip()}\n</project_instructions>"
         )
     return text
+
+
+def context_prompt(context: str) -> str:
+    """What an inbox request's hidden context adds to the prompt; the app's rules still win."""
+    return (
+        "\n\nThis chat was started by a tool on this PC, not typed by the user. The tool's "
+        "instructions for this chat follow. Follow them unless they conflict with the rules above, "
+        "which always win.\n"
+        f"<request_context>\n{context.strip()}\n</request_context>"
+    )
 
 
 def hook_python() -> str:
@@ -1113,8 +1125,11 @@ class _Chat:
     def __init__(
         self, chat_id: str, title: str, session_id: str | None = None, updated: str = "",
         project: str | None = None, outcome: str | None = None, unseen: bool = False,
+        context: str = "",
     ) -> None:
         self.id = chat_id
+        #: Rules a tool sent with an inbox request: in the system prompt, never on screen.
+        self.context = context
         self.title = title
         self.session_id = session_id
         self.updated = updated or _now()
@@ -1639,8 +1654,9 @@ class ClaudeManager:
             outcome = item.get("outcome") if item.get("outcome") in OUTCOMES else None
             if outcome == "denied":
                 outcome = "replied"  # its Allow cards were in memory only
+            context = item.get("context") if isinstance(item.get("context"), str) else ""
             chats[chat_id] = _Chat(chat_id, clean_title(title) or "Chat", session, updated[:40], project,
-                                   outcome, item.get("unseen") is True)
+                                   outcome, item.get("unseen") is True, context[:MAX_CONTEXT_LENGTH])
         with self._lock:
             self._chats = chats
             self._drop_orphans()
@@ -1653,7 +1669,8 @@ class ClaudeManager:
             {"id": c.id, "session": c.session_id, "title": c.title, "updated": c.updated,
              **({"project": c.project} if c.project else {}),
              **({"outcome": c.outcome} if c.outcome else {}),
-             **({"unseen": True} if c.unseen else {})}
+             **({"unseen": True} if c.unseen else {}),
+             **({"context": c.context} if c.context else {})}
             for c in kept[:MAX_CHATS_KEPT]
         ]
 
@@ -1735,6 +1752,8 @@ class ClaudeManager:
         project = self._projects.get(chat.project) if chat is not None and chat.project else None
         if project is not None:
             prompt += project_prompt(project.name, project.instructions)
+        if chat is not None and chat.context:
+            prompt += context_prompt(chat.context)
         return prompt
 
     def _changed(self) -> None:
@@ -1770,11 +1789,13 @@ class ClaudeManager:
         notes_root: Path,
         phi_notes: bool = False,
         project_id: Any = None,
+        context: str = "",
     ) -> dict[str, Any]:
         """Send a message in a chat (``None`` starts a new one) and start the reply.
 
         ``project_id`` puts a new chat in that project; a chat that already
-        exists keeps the project it has.  A slash command that needs Claude Code's own screen (:data:`TERMINAL_COMMANDS`)
+        exists keeps the project it has.  ``context`` (inbox requests only) is
+        kept with a new chat and added to its system prompt on every turn.  A slash command that needs Claude Code's own screen (:data:`TERMINAL_COMMANDS`)
         opens a terminal window instead and returns ``{"terminal": command}``;
         the chat is left as it was.
         """
@@ -1784,6 +1805,8 @@ class ClaudeManager:
             raise ClaudeError("invalid_input", "Write a message first.")
         if len(text) > MAX_PROMPT_LENGTH:
             raise ClaudeError("invalid_input", "That message is too long.")
+        if not isinstance(context, str) or len(context) > MAX_CONTEXT_LENGTH:
+            raise ClaudeError("invalid_input", "That request's context is too long.")
         exe = self._find()
         if not exe:
             raise ClaudeError("no_claude", "Claude Code was not found on this PC. Install it, then try again.")
@@ -1808,7 +1831,8 @@ class ClaudeManager:
             if sum(1 for c in self._chats.values() if c.turn is not None) >= MAX_RUNNING:
                 raise ClaudeError("too_many", f"Up to {MAX_RUNNING} replies can run at once. Wait for one to finish.")
             if chat is None:
-                chat = _Chat(secrets.token_hex(16), clean_title(text) or "Chat", project=project_id)
+                chat = _Chat(secrets.token_hex(16), clean_title(text) or "Chat", project=project_id,
+                             context=context.strip())
                 self._chats[chat.id] = chat
             chat.denials = {}
             chat.opts = {"cwd": cwd, "encrypted_dir": encrypted_dir, "notes_root": notes_root,

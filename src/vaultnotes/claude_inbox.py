@@ -3,7 +3,12 @@
 A tool such as ``tools\\juno-watch`` (Slack messages that ask Juno for help)
 writes one JSON file per request into ``%LOCALAPPDATA%\\VaultNotes\\claude-inbox``::
 
-    {"project": "Support", "text": "the first message of the new chat"}
+    {"project": "Support", "text": "the first message of the new chat",
+     "context": "optional: instructions for that chat, kept out of the chat window"}
+
+``text`` is what the chat shows as its first message.  ``context`` goes into
+that chat's system prompt on every turn instead, so ids and standing rules
+don't clutter the window.
 
 While the app runs, :class:`InboxWatcher` looks at the folder every few seconds
 and hands each request to ``deliver``, which starts a new chat in that project.
@@ -53,8 +58,8 @@ def pending(folder: Path) -> list[Path]:
         return []
 
 
-def read_request(path: Path) -> tuple[str, str] | None:
-    """``(project, text)`` from a request file, or None when it is damaged."""
+def read_request(path: Path) -> tuple[str, str, str] | None:
+    """``(project, text, context)`` from a request file, or None when it is damaged."""
     try:
         if path.stat().st_size > MAX_REQUEST_BYTES:
             return None
@@ -68,7 +73,10 @@ def read_request(path: Path) -> tuple[str, str] | None:
         return None
     if not isinstance(text, str) or not text.strip():
         return None
-    return project.strip(), text
+    context = data.get("context", "")
+    if not isinstance(context, str):
+        return None
+    return project.strip(), text, context.strip()
 
 
 def _set_aside(path: Path) -> None:
@@ -84,12 +92,12 @@ def _set_aside(path: Path) -> None:
 
 
 class InboxWatcher:
-    """Hands each request in ``folder`` to ``deliver(project, text)``."""
+    """Hands each request in ``folder`` to ``deliver(project, text, context)``."""
 
     def __init__(
         self,
         folder: Path,
-        deliver: Callable[[str, str], object],
+        deliver: Callable[[str, str, str], object],
         interval: float = INBOX_POLL_SECONDS,
     ) -> None:
         self.folder = folder

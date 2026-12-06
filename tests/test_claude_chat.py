@@ -2132,3 +2132,32 @@ def test_a_hook_block_gets_a_note_not_an_allow_card(tmp_path: Path) -> None:
     assert done["kind"] == "done"
     assert [c["id"] for c in done["denials"]] == ["t2"]  # the real permission denial keeps its card
     assert done["hook_blocked"] == [send]
+
+def test_an_inbox_chat_keeps_its_hidden_context_on_every_turn_and_across_a_restart(tmp_path: Path) -> None:
+    h = Harness(tmp_path, [reply(delta("a"), result()), reply(delta("b"), result()), reply(delta("c"), result())])
+
+    def prompt_at(i: int) -> str:
+        argv = h.spawned[i][0]
+        return argv[argv.index("--append-system-prompt") + 1]
+
+    chat_id = h.manager.send(None, "From Tim in #support:\n> look at this", cwd=h.root, encrypted_dir=h.encrypted,
+                             notes_root=h.root, context="Channel C1, ts 1.2. Post the reply in that thread.")["chat"]["id"]
+    h.wait()
+    assert prompt_at(0).startswith("You are running in the Claude space")  # the app's rules come first
+    assert "<request_context>\nChannel C1, ts 1.2." in prompt_at(0)
+    h.send(chat_id, "and now?")
+    assert "Channel C1, ts 1.2." in prompt_at(1)  # later turns keep it
+    h.send(None, "plain")
+    assert "request_context" not in prompt_at(2)  # other chats don't get it
+    saved = h.manager.dump()
+    assert {c["id"]: c.get("context") for c in saved}[chat_id] == "Channel C1, ts 1.2. Post the reply in that thread."
+    fresh = ClaudeManager(lambda *_: None)
+    fresh.load(saved)
+    assert fresh.dump() == saved  # survives a restart
+
+
+def test_too_much_context_is_refused(tmp_path: Path) -> None:
+    h = Harness(tmp_path, [])
+    with pytest.raises(ClaudeError) as exc:
+        h.manager.send(None, "hi", cwd=h.root, encrypted_dir=h.encrypted, notes_root=h.root, context="x" * 20_001)
+    assert exc.value.code == "invalid_input"

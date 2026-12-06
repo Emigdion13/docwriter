@@ -27,7 +27,7 @@ def test_requests_are_delivered_oldest_first_and_removed(tmp_path: Path) -> None
     drop(tmp_path, "2.json", {"project": "Support", "text": "second"})
     drop(tmp_path, "1.json", {"project": "Support", "text": "first"})
     got: list[tuple[str, str]] = []
-    assert InboxWatcher(tmp_path, lambda p, t: got.append((p, t))).poll_once() == 2
+    assert InboxWatcher(tmp_path, lambda p, t, c: got.append((p, t))).poll_once() == 2
     assert got == [("Support", "first"), ("Support", "second")]
     assert pending(tmp_path) == []
 
@@ -39,7 +39,7 @@ def test_requests_are_delivered_oldest_first_and_removed(tmp_path: Path) -> None
 def test_damaged_requests_move_to_bad(tmp_path: Path, data: Any) -> None:
     drop(tmp_path, "1.json", data)
     got: list[Any] = []
-    assert InboxWatcher(tmp_path, lambda p, t: got.append(p)).poll_once() == 0
+    assert InboxWatcher(tmp_path, lambda p, t, c: got.append(p)).poll_once() == 0
     assert got == []
     assert (tmp_path / "bad" / "1.json").is_file()
     assert pending(tmp_path) == []
@@ -50,7 +50,7 @@ def test_a_request_that_must_wait_stays_and_holds_the_rest(tmp_path: Path) -> No
     drop(tmp_path, "2.json", {"project": "Support", "text": "second"})
     calls: list[str] = []
 
-    def busy(project: str, text: str) -> None:
+    def busy(project: str, text: str, context: str) -> None:
         calls.append(text)
         raise InboxRetry
 
@@ -64,7 +64,7 @@ def test_a_refused_request_moves_to_bad_and_the_next_one_runs(tmp_path: Path) ->
     drop(tmp_path, "2.json", {"project": "Support", "text": "fine"})
     got: list[str] = []
 
-    def deliver(project: str, text: str) -> None:
+    def deliver(project: str, text: str, context: str) -> None:
         if text == "refused":
             raise InboxReject
         got.append(text)
@@ -80,7 +80,7 @@ def test_an_oversized_file_is_damaged(tmp_path: Path) -> None:
 
 
 def test_a_missing_folder_is_just_empty(tmp_path: Path) -> None:
-    assert InboxWatcher(tmp_path / "nope", lambda p, t: None).poll_once() == 0
+    assert InboxWatcher(tmp_path / "nope", lambda p, t, c: None).poll_once() == 0
 
 
 # -- the Api ------------------------------------------------------------
@@ -152,3 +152,20 @@ def test_send_errors_wait_or_refuse(api: Api, monkeypatch: pytest.MonkeyPatch, c
     Sent(api, monkeypatch, error=code)
     with pytest.raises(outcome):
         api._claude_inbox_deliver("Support", "hello")
+
+
+def test_context_is_read_and_must_be_text(tmp_path: Path) -> None:
+    ok = drop(tmp_path, "1.json", {"project": "Support", "text": "hi", "context": "  rules  "})
+    assert read_request(ok) == ("Support", "hi", "rules")
+    plain = drop(tmp_path, "2.json", {"project": "Support", "text": "hi"})
+    assert read_request(plain) == ("Support", "hi", "")
+    bad = drop(tmp_path, "3.json", {"project": "Support", "text": "hi", "context": 5})
+    assert read_request(bad) is None
+
+
+def test_the_context_goes_to_send_not_to_the_window(api: Api, monkeypatch: pytest.MonkeyPatch) -> None:
+    api._save_claude(enabled=True)
+    sent = Sent(api, monkeypatch)
+    api._claude_inbox_deliver("Support", "From Tim:\n> hi", "ids and rules")
+    assert sent.calls[0]["context"] == "ids and rules"
+    assert sent.events[0][1]["text"] == "From Tim:\n> hi"

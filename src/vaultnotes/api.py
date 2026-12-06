@@ -2853,9 +2853,11 @@ class Api:
         """Start looking at the inbox folder (the app calls this once its window exists)."""
         self.claude_inbox.start()
 
-    def _claude_inbox_deliver(self, project_name: str, text: str) -> None:
+    def _claude_inbox_deliver(self, project_name: str, text: str, context: str = "") -> None:
         """Start a new chat for an inbox request, in the project of that name.
 
+        ``text`` is the chat's first message; ``context`` (the requesting tool's
+        rules and ids) stays out of the window, in that chat's system prompt.
         The project is made when it is missing.  Raises :class:`InboxRetry`
         while the request cannot start (Claude space off, too many replies),
         :class:`InboxReject` when it never can.
@@ -2869,7 +2871,8 @@ class Api:
                 if project is None:
                     project = self.claude.save_project(None, project_name, "")
                 result = self.claude.send(None, text, **self._claude_paths(),
-                                          phi_notes=self._vertex_status()["ready"], project_id=project["id"])
+                                          phi_notes=self._vertex_status()["ready"], project_id=project["id"],
+                                          context=context)
             except ClaudeError as exc:
                 if exc.code in ("too_many", "no_claude", "no_folder"):
                     raise InboxRetry from exc
