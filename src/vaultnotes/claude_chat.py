@@ -52,7 +52,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePath
 from typing import Any, Callable, Iterable
 
-from vaultnotes import claude_permit, claude_queue
+from vaultnotes import claude_permit, claude_queue, juno_policy
 from vaultnotes.claude_map import RECENT, Book, LiveRun
 from vaultnotes.claude_runs import MAX_READ, RunLog
 from vaultnotes.claude_paste import default_paste_root, is_pasted
@@ -1672,6 +1672,8 @@ class ClaudeManager:
             return True, ""
         if wide_covers(rules, request, self.encrypted_dir):
             return True, ""
+        if chat.context and juno_policy.auto_allow(name, data, cwd=self.cwd):
+            return True, ""  # a Juno chat (inbox request): nobody is there to ask
         return None
 
     def _check_asks(self, chat: _Chat) -> None:

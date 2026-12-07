@@ -160,10 +160,11 @@ class Harness:
         self.settings.append(settings_of(argv))
         return proc
 
-    def send(self, chat_id: Any, text: Any, wait: bool = True) -> dict[str, Any]:
+    def send(self, chat_id: Any, text: Any, wait: bool = True, context: str = "") -> dict[str, Any]:
         self._done.clear()
         self.events.clear()
-        res = self.manager.send(chat_id, text, cwd=self.root, encrypted_dir=self.encrypted, notes_root=self.root)
+        res = self.manager.send(chat_id, text, cwd=self.root, encrypted_dir=self.encrypted, notes_root=self.root,
+                                context=context)
         if wait:
             self.wait()
         return res
@@ -1506,6 +1507,37 @@ def test_the_encrypted_vault_is_refused_without_asking(tmp_path: Path) -> None:
     auto = first(h, "permission_auto")
     assert auto["tool"] == "PowerShell" and "Encrypted vault" in auto["message"]
     assert "permission" not in h.kinds()
+    gate.set()
+    h.wait()
+
+
+def test_a_juno_chat_runs_safe_tools_without_asking_but_not_risky_ones(tmp_path: Path) -> None:
+    gate = threading.Event()
+    h = Harness(tmp_path, [AskingProcess([message_start()], [result()], gate)])
+    chat_id = h.send(None, "Juno · Tim in #support", wait=False, context="From: Tim (U1)")["chat"]["id"]
+    folder = h.permit_root / chat_id
+    read = {"tool_name": "Bash", "input": {"command": "cat notes.md | grep -i juno | head -5"}, "tool_use_id": "t1"}
+    thread, box = tool_asks(folder, read)
+    thread.join(3)
+    assert box["answer"] == (True, "")
+    post = {"tool_name": "mcp__plugin_slack_slack__slack_send_message", "input": {"channel_id": "C1", "message": "hi"},
+            "tool_use_id": "t2"}
+    thread, box = tool_asks(folder, post)
+    thread.join(3)
+    assert box["answer"] == (True, "")
+    assert "permission" not in h.kinds()
+    tool_asks(folder, {"tool_name": "Bash", "input": {"command": "git push origin main"}, "tool_use_id": "t3"})
+    assert first(h, "permission")["tool"] == "Bash"
+    gate.set()
+    h.wait()
+
+
+def test_an_ordinary_chat_still_asks_for_a_safe_tool(tmp_path: Path) -> None:
+    gate = threading.Event()
+    h = Harness(tmp_path, [AskingProcess([message_start()], [result()], gate)])
+    chat_id = h.send(None, "look", wait=False)["chat"]["id"]
+    tool_asks(h.permit_root / chat_id, {"tool_name": "Bash", "input": {"command": "cat notes.md"}, "tool_use_id": "t1"})
+    assert first(h, "permission")["tool"] == "Bash"
     gate.set()
     h.wait()
 
