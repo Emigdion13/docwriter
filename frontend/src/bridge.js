@@ -1319,6 +1319,20 @@ export const bridge = {
     return { ok: true };
   },
 
+  /** Permission pop-ups nobody answered in time, newest first. */
+  async claude_missed() {
+    const api = await waitForBridge();
+    if (api?.claude_missed) return await api.claude_missed();
+    return { ok: true, missed: [] };
+  },
+
+  /** "allow": allow a missed question in its chat and ask Claude to redo it; "dismiss": drop it. */
+  async claude_missed_answer(ask_id, choice) {
+    const api = await waitForBridge();
+    if (api?.claude_missed_answer) return await api.claude_missed_answer(ask_id, choice);
+    return { error: 'not_found', message: 'That question is not in the list any more.' };
+  },
+
   /** The saved "Always allow" rules. */
   async claude_always() {
     const api = await waitForBridge();

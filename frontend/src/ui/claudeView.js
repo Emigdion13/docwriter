@@ -53,6 +53,9 @@ export function createClaudeView({ onStateChanged, notify, onOpenFile }) {
         </div>
         <span class="cl-vertex" id="cl-vertex" hidden></span>
         <span class="meta" id="cl-status"></span>
+        <button class="btn icon cl-missed-btn" id="cl-missed" type="button" aria-label="Missed questions" title="Questions that timed out while you were away: allow them now">
+          ${icon('clock', 16)}<span class="cl-missed-count" hidden></span>
+        </button>
         <button class="btn icon" id="cl-rules" type="button" aria-label="Always-allowed rules" title="What Claude may always do without asking">
           ${icon('shield', 16)}
         </button>
@@ -185,6 +188,7 @@ export function createClaudeView({ onStateChanged, notify, onOpenFile }) {
     root.querySelector('#cl-missing').hidden = info.available !== false;
     root.querySelector('#cl-enable').disabled = info.available === false;
     whereEl.textContent = !info.enabled ? 'Off' : (active?.title || 'New chat');
+    paintMissed();
     const t = active;
     const empty = !!t && !t.inner.childElementCount;
     startEl.hidden = !(info.enabled && empty);
@@ -998,7 +1002,13 @@ export function createClaudeView({ onStateChanged, notify, onOpenFile }) {
       timerText.textContent = left
         ? `Claude is waiting. No answer in ${m}:${s} counts as Deny.`
         : 'Time is up: Claude was told no. It will show up as a card in the chat.';
-      if (!left) overlay.querySelectorAll('.cl-ask-actions button').forEach(b => { b.disabled = true; });
+      if (!left && !item.expired) {
+        // Python closes it when the tool gives up; this is the backstop, so a
+        // dead pop-up never blocks the app or hides the questions behind it.
+        item.expired = true;
+        overlay.querySelectorAll('.cl-ask-actions button').forEach(b => { b.disabled = true; });
+        setTimeout(() => { if (askShown?.item === item) closeAsk(); }, 4000);
+      }
     };
     tick();
     const timer = setInterval(tick, 1000);
@@ -1034,6 +1044,109 @@ export function createClaudeView({ onStateChanged, notify, onOpenFile }) {
     paintAskCount();
     requestAnimationFrame(() => overlay.classList.add('open'));
     setTimeout(() => overlay.querySelector('[data-a="once"]')?.focus(), 60);
+  }
+
+  /* Pop-ups that timed out while nobody was there: the toolbar count and the list. */
+  function paintMissed() {
+    const count = root.querySelector('.cl-missed-count');
+    if (!count) return;
+    const n = info.enabled ? Number(info.missed) || 0 : 0;
+    count.hidden = !n;
+    count.textContent = n > 9 ? '9+' : String(n);
+    root.querySelector('#cl-missed').classList.toggle('has-missed', n > 0);
+  }
+
+  async function openMissed() {
+    const res = await bridge.claude_missed();
+    if (res?.error) { notify?.(res.message || 'The missed questions could not be read.'); return; }
+    const overlay = document.createElement('div');
+    overlay.className = 'overlay';
+    overlay.setAttribute('role', 'dialog');
+    overlay.setAttribute('aria-modal', 'true');
+    overlay.innerHTML = `
+      <div class="dialog cl-rules-dialog">
+        <h3>Missed questions</h3>
+        <p class="dlg-sub">Claude asked these while you were away and was told no when time ran out.
+          "Allow &amp; redo" allows that exact action in its chat and asks Claude to do it now.</p>
+        <ul class="cl-rules-list cl-missed-list"></ul>
+        <div class="dlg-actions"><button class="btn primary" type="button" data-x="close">Done</button></div>
+      </div>
+    `;
+    const list = overlay.querySelector('.cl-missed-list');
+    let items = res.missed || [];
+    const draw = () => {
+      list.innerHTML = '';
+      info.missed = items.length;
+      paintMissed();
+      if (!items.length) {
+        const none = document.createElement('li');
+        none.className = 'cl-rules-empty';
+        none.textContent = 'Nothing missed. Questions that time out show up here.';
+        list.appendChild(none);
+      }
+      for (const m of items) {
+        const li = document.createElement('li');
+        const what = document.createElement('div');
+        what.className = 'cl-missed-what';
+        // Text, never HTML: tool input comes from Claude.
+        const head = document.createElement('div');
+        head.className = 'cl-missed-head';
+        const when = new Date(m.at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+        head.textContent = `${when} · ${m.title || 'Chat'}${m.running ? ' (still replying)' : ''}`;
+        const code = document.createElement('code');
+        code.textContent = `${m.tool} ${m.summary || ''}`.trim();
+        what.append(head, code);
+        const allow = document.createElement('button');
+        allow.type = 'button';
+        allow.className = 'btn primary';
+        allow.textContent = 'Allow & redo';
+        allow.title = m.running
+          ? 'Allow it in that chat; Claude gets the go-ahead at its next step'
+          : 'Allow it in that chat and ask Claude to do it now';
+        const drop = document.createElement('button');
+        drop.type = 'button';
+        drop.className = 'btn icon';
+        drop.title = 'Dismiss: leave it refused';
+        drop.setAttribute('aria-label', 'Dismiss');
+        drop.innerHTML = icon('x', 14);
+        const answer = async (choice) => {
+          allow.disabled = drop.disabled = true;
+          const out = await bridge.claude_missed_answer(m.id, choice);
+          if (out?.error && out.error !== 'not_found') {
+            notify?.(out.message || 'That could not be done.');
+            allow.disabled = drop.disabled = false;
+            return;
+          }
+          items = items.filter(x => x.id !== m.id);
+          draw();
+          if (choice === 'allow' && !out?.error) {
+            const thread = byChat(m.chat);
+            if (thread && !out.queued) {
+              thread.running = true;
+              thread.stick = true;
+              setStatus(thread, 'Allowed. Claude is retrying…');
+            }
+            notify?.(out.queued ? `Allowed. “${m.title}” gets it at its next step.` : `Allowed. “${m.title}” is redoing it.`);
+            refreshChats();
+          }
+        };
+        allow.onclick = () => answer('allow');
+        drop.onclick = () => answer('dismiss');
+        li.append(what, allow, drop);
+        list.appendChild(li);
+      }
+    };
+    draw();
+    const done = () => {
+      overlay.classList.remove('open');
+      setTimeout(() => overlay.remove(), 260);
+    };
+    overlay.querySelector('[data-x="close"]').onclick = done;
+    overlay.addEventListener('mousedown', (e) => { if (e.target === overlay) done(); });
+    overlay.addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.stopPropagation(); done(); } });
+    document.getElementById('overlays-root')?.appendChild(overlay);
+    requestAnimationFrame(() => overlay.classList.add('open'));
+    setTimeout(() => overlay.querySelector('[data-x="close"]')?.focus(), 60);
   }
 
   /* The saved "Always allow" rules, each with a Remove button. */
@@ -1103,7 +1216,10 @@ export function createClaudeView({ onStateChanged, notify, onOpenFile }) {
     // Pop-ups are app-wide: shown even before the chat's thread exists.
     // ...and the chat list shows the chat as waiting for the user meanwhile.
     if (ev.kind === 'permission') { enqueueAsk(ev); refreshChats(); return; }
-    if (ev.kind === 'permission_done') { dropAsks(ev.ids); refreshChats(); return; }
+    if (ev.kind === 'permission_done') {
+      if (typeof ev.missed === 'number') { info.missed = ev.missed; paintMissed(); }
+      dropAsks(ev.ids); refreshChats(); return;
+    }
     // A tool on this PC (juno-watch) started a chat: list it and say so.
     if (ev.kind === 'inbox') {
       // Draw it like a chat typed here: the request as the first bubble, then the
@@ -1471,6 +1587,7 @@ export function createClaudeView({ onStateChanged, notify, onOpenFile }) {
   // A new chat stays in the open chat's project, like Ctrl+Shift+T in a project.
   root.querySelector('#cl-new-chat').onclick = () => { newChat(active?.project || null); };
   root.querySelector('#cl-rules').onclick = () => openRules();
+  root.querySelector('#cl-missed').onclick = () => openMissed();
   root.querySelector('#cl-enable').onclick = () => enable();
 
   const starters = root.querySelector('#cl-starters');

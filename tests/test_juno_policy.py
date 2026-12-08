@@ -43,6 +43,21 @@ SAFE_BASH = [
     "kubectl get pods -n dataingest | grep tufts",
     "ls /tmp && cat /tmp/x.json > /dev/null",
     "awk 'NR<=4 || /Failed/' C:/Users/JuanNunez/scratch/a.txt",
+    # 2026-12-07 replay: per-tenant SQL through q.ps1, and Python that writes only into scratch
+    "powershell -NoProfile -ExecutionPolicy Bypass -File C:/Users/JuanNunez/tools/sqlq/q.ps1 "
+    "-SqlFile C:/Users/JuanNunez/scratch/3345/golive.sql -Datasource tokenauth-prod-wellspanhealth-ro 2>&1 | head -60",
+    "cd C:/Users/JuanNunez/scratch/3721 && python - <<'EOF'\nimport re\ns=open('v71.ps1').read()\n"
+    "s=re.sub('a','b',s)\nopen('v71b.ps1','w').write(s)\nEOF",
+    "mkdir -p /c/Users/JuanNunez/scratch/post-audit/3703 && python -I -c \"\nimport csv\n"
+    "ids=[r['Id'] for r in csv.DictReader(open(r'C:/Users/JuanNunez/scratch/3703/rows.csv'))]\n"
+    "open(r'C:/Users/JuanNunez/scratch/post-audit/3703/spot.sql','w').write(','.join(ids))\"",
+    "python -c \"import json\nfp=r'C:/Users/JuanNunez/scratch/post-audit/x.json'\n"
+    "json.dump({'a':1},open(fp,'w',encoding='utf-8'))\"",
+    "python - <<'EOF'\nwith open('C:/Users/JuanNunez/scratch/a.txt', 'w') as f:\n    f.write('x')\nEOF",
+    "schtasks //query //fo CSV //nh 2>/dev/null | grep -iv Microsoft | head -40",
+    "schtasks /query /tn \"Claude - juno-bot\" /v /fo LIST",
+    "mkdir -p C:/Users/JuanNunez/tools/logq/scratch && cat > C:/Users/JuanNunez/tools/logq/scratch/t.kql <<'EOF'\n"
+    "traces | take 1\nEOF",
 ]
 
 RISKY_BASH = [
@@ -89,6 +104,24 @@ RISKY_BASH = [
     "awk '{print $0 \";\" > (\"out\" NR)}' a.sql",
     "unknowntool --do-things",
     "echo x > C:/Users/JuanNunez/scratch/../.claude/x",
+    # hand-written connection scripts skip the sqlq read-only guard: still ask
+    "powershell -NoProfile -ExecutionPolicy Bypass -File C:/Users/JuanNunez/scratch/3345/golive1207.ps1",
+    # Python writes outside scratch, or to a path it can't pin down
+    "cd C:/Users/JuanNunez/repos/vaultnotes && python - <<'EOF'\nopen('notes.py','w').write('')\nEOF",
+    "python - <<'EOF'\nopen('C:/Users/JuanNunez/.bashrc','a').write('x')\nEOF",
+    "python - <<'EOF'\nfp='C:/Users/JuanNunez/scratch/a'\nfp='C:/Users/JuanNunez/.bashrc'\nopen(fp,'w')\nEOF",
+    "python - <<'EOF'\nfor fp in ['C:/Users/JuanNunez/.bashrc']:\n    open(fp,'w')\nEOF",
+    "python - <<'EOF'\nimport sys\nopen(sys.argv[1],'w').write('x')\nEOF",
+    "python - <<'EOF'\nfrom pathlib import Path\nPath('C:/Users/JuanNunez/.bashrc').open('w').write('x')\nEOF",
+    "python - <<'EOF'\nimport io\nio.FileIO('C:/Users/JuanNunez/.bashrc','w')\nEOF",
+    "python - <<EOF\nopen('$HOME/.bashrc','w')\nEOF",
+    "python - <<'EOF'\nopen('C:/Users/JuanNunez/scratch/../.claude/settings.json','w')\nEOF",
+    "python -",
+    "cd C:/Users/JuanNunez/scratch && python -c \"import os; os.chdir('..'); open('x','w')\"",
+    "schtasks /delete /tn x /f",
+    "schtasks /query /tn x; schtasks /run /tn x",
+    "schtasks /create /tn x /tr calc.exe /sc once /st 00:00",
+    "schtasks",
 ]
 
 

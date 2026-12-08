@@ -2779,6 +2779,8 @@ class Api:
             "choice": self.claude.choice(),
             # Pop-ups still waiting, so a reloaded page shows them again.
             "asks": self.claude.waiting_asks() if enabled else [],
+            # Pop-ups that timed out, for the "Missed" button's count.
+            "missed": len(self.claude.missed_list()) if enabled else 0,
         }
 
     @bridge_method
@@ -2968,6 +2970,19 @@ class Api:
         if res.get("always_changed"):
             self._save_claude(always=self.claude.always_list())
         return {"ok": True}
+
+    @bridge_method
+    def claude_missed(self) -> dict[str, Any]:
+        """Permission pop-ups nobody answered in time, newest first."""
+        self._require_claude()
+        return {"ok": True, "missed": self.claude.missed_list()}
+
+    @bridge_method
+    def claude_missed_answer(self, ask_id: str, choice: str) -> dict[str, Any]:
+        """``allow``: allow a missed question in its chat and ask Claude to redo it; ``dismiss``: drop it."""
+        self._require_claude()
+        return {"ok": True, **self.claude.answer_missed(ask_id, choice, **self._claude_paths(),
+                                                        phi_notes=self._vertex_status()["ready"])}
 
     @bridge_method
     def claude_always(self) -> dict[str, Any]:

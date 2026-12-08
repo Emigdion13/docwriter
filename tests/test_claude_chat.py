@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 
-from vaultnotes import claude_permit, claude_queue
+from vaultnotes import claude_chat, claude_permit, claude_queue
 from vaultnotes.api import Api
 from vaultnotes.backup.gdrive_auth import TokenStore
 from vaultnotes.claude_chat import (
@@ -1372,6 +1372,125 @@ def test_a_question_pops_up_and_always_allow_saves_the_exact_rule(tmp_path: Path
     # Every later turn starts with it allowed, so Claude Code does not even ask.
     h.send(chat_id, "again")
     assert "Edit(C:/n/a.md)" in h.settings[1]["permissions"]["allow"]
+
+
+def test_a_question_that_times_out_closes_its_pop_up_and_the_next_one_shows(tmp_path: Path) -> None:
+    """2026-12-07: an unanswered pop-up timed out but stayed open, greyed out, and hid every later one."""
+    gate = threading.Event()
+    h = Harness(tmp_path, [AskingProcess([message_start()], [result()], gate)])
+    chat_id = h.send(None, "write it", wait=False)["chat"]["id"]
+    folder = h.permit_root / chat_id
+    thread, box = tool_asks(folder, WRITE_REQ, timeout=0.3)
+    ev = first(h, "permission")
+    thread.join(3)
+    assert box["answer"] == (False, claude_permit.DENIED_TIMEOUT)
+    done = first(h, "permission_done")
+    assert (done["ids"], done["choice"]) == ([ev["id"]], "timeout")
+    assert h.manager.waiting_asks() == []
+    # The turn goes on: its next question is shown and can still be answered.
+    thread, box = tool_asks(folder, WRITE_REQ)
+    assert eventually(lambda: len([e for e in h.events if e["kind"] == "permission"]) == 2)
+    second = [e for e in h.events if e["kind"] == "permission"][1]
+    assert [a["id"] for a in h.manager.waiting_asks()] == [second["id"]]
+    h.manager.answer_permission(chat_id, second["id"], "once")
+    thread.join(3)
+    assert box["answer"] == (True, "")
+    gate.set()
+    h.wait()
+
+
+def _miss_one(h: Harness) -> tuple[str, str]:
+    """Start a chat whose one question times out; returns (chat id, ask id)."""
+    chat_id = h.send(None, "write it", wait=False)["chat"]["id"]
+    thread, box = tool_asks(h.permit_root / chat_id, WRITE_REQ, timeout=0.3)
+    ev = first(h, "permission")
+    thread.join(3)
+    assert box["answer"] == (False, claude_permit.DENIED_TIMEOUT)
+    assert first(h, "permission_done")["missed"] == 1
+    return chat_id, ev["id"]
+
+
+def test_a_timed_out_question_is_kept_in_the_missed_list(tmp_path: Path) -> None:
+    """2026-12-07: Juan wanted a button to see the questions he missed and answer them after all."""
+    gate = threading.Event()
+    h = Harness(tmp_path, [AskingProcess([message_start()], [result()], gate)])
+    chat_id, ask_id = _miss_one(h)
+    [item] = h.manager.missed_list()
+    assert item["id"] == ask_id and item["chat"] == chat_id
+    assert (item["tool"], item["summary"], item["running"]) == ("Write", "C:/n/a.md", True)
+    assert "denial" not in item  # tool input stays in Python
+    gate.set()
+    h.wait()
+    assert h.manager.missed_list()[0]["running"] is False  # still there once the reply ended
+
+
+def test_allow_a_missed_question_allows_it_in_its_chat_and_asks_claude_to_redo_it(tmp_path: Path) -> None:
+    gate = threading.Event()
+    h = Harness(tmp_path, [AskingProcess([message_start()], [result()], gate), reply(delta("done"), result())])
+    _, ask_id = _miss_one(h)
+    gate.set()
+    h.wait()
+    h._done.clear()
+    out = h.manager.answer_missed(ask_id, "allow", cwd=h.root, encrypted_dir=h.encrypted, notes_root=h.root)
+    h.wait()
+    assert (out["missed"], out["queued"]) == (0, False)
+    argv, _, proc = h.spawned[1]
+    assert argv[argv.index("--resume") + 1] == SESSION
+    assert "Edit(C:/n/a.md)" in h.settings[1]["permissions"]["allow"]
+    assert b"I have now allowed this" in proc.stdin.data and b"C:/n/a.md" in proc.stdin.data
+    assert h.manager.missed_list() == []
+
+
+def test_allow_a_missed_question_while_the_chat_still_replies_queues_it(tmp_path: Path) -> None:
+    gate = threading.Event()
+    h = Harness(tmp_path, [AskingProcess([message_start()], [result()], gate)])
+    chat_id, ask_id = _miss_one(h)
+    out = h.manager.answer_missed(ask_id, "allow", cwd=h.root, encrypted_dir=h.encrypted, notes_root=h.root)
+    assert out["queued"] is True and out["id"]
+    # The same request asked again in this turn is allowed without a pop-up.
+    thread, box = tool_asks(h.permit_root / chat_id, WRITE_REQ)
+    thread.join(3)
+    assert box["answer"] == (True, "")
+    gate.set()
+    h.wait()
+
+
+def test_dismiss_a_missed_question_and_unknown_ids(tmp_path: Path) -> None:
+    gate = threading.Event()
+    h = Harness(tmp_path, [AskingProcess([message_start()], [result()], gate)])
+    chat_id, ask_id = _miss_one(h)
+    kw = {"cwd": h.root, "encrypted_dir": h.encrypted, "notes_root": h.root}
+    with pytest.raises(ClaudeError) as err:
+        h.manager.answer_missed(ask_id, "maybe", **kw)
+    assert err.value.code == "invalid_input"
+    assert h.manager.answer_missed(ask_id, "dismiss", **kw) == {"missed": 0}
+    with pytest.raises(ClaudeError) as err:
+        h.manager.answer_missed(ask_id, "allow", **kw)
+    assert err.value.code == "not_found"
+    assert "Edit(C:/n/a.md)" not in h.manager._chats[chat_id].allowed
+    gate.set()
+    h.wait()
+
+
+def test_missed_questions_of_a_removed_chat_drop_out(tmp_path: Path) -> None:
+    gate = threading.Event()
+    h = Harness(tmp_path, [AskingProcess([message_start()], [result()], gate)])
+    chat_id, _ = _miss_one(h)
+    gate.set()
+    h.wait()
+    h.manager.forget(chat_id)
+    assert h.manager.missed_list() == []
+
+
+def test_the_missed_list_keeps_only_the_newest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(claude_chat, "MAX_MISSED", 2)
+    h = Harness(tmp_path, [])
+    chat = claude_chat._Chat("c" * 32, "t")
+    h.manager._chats[chat.id] = chat
+    with h.manager._lock:
+        for i in range(3):
+            h.manager._remember_missed(chat, f"{i}-0000000{i}", WRITE_REQ)
+    assert [m["id"] for m in h.manager.missed_list()] == ["2-00000002", "1-00000001"]
 
 
 # ----------------------------------------------------------------------
