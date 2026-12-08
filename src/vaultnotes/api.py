@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from vaultnotes import applog
 from vaultnotes.autolock import AutoLock
 from vaultnotes.calllock import CallLock
 from vaultnotes.backup.gdrive_auth import (
@@ -65,6 +66,7 @@ from vaultnotes.claude_runs import RunLog
 from vaultnotes.claude_inbox import InboxBusy, InboxReject, InboxRetry, InboxWatcher, default_inbox_root
 from vaultnotes.claude_paste import PasteError, save_image
 from vaultnotes.mcp_server import McpServer
+from vaultnotes.winnotify import AskNotifier
 from vaultnotes.text_editor import TEXT_FILE_TYPES, ChatFileLinks, EditorError, EditorFiles
 from vaultnotes.render import render_markdown, render_preview, toggle_task
 from vaultnotes.tags import (
@@ -306,6 +308,8 @@ class Api:
 
         #: The Claude space's chats.  Replies arrive as events from the chat's
         #: own threads; the list of chats is saved in settings.json.
+        #: A pop-up in a minimized window is invisible: flash the taskbar + Windows toast.
+        self.ask_notifier = AskNotifier(log=lambda msg: applog.log.warning(msg))
         self.claude = ClaudeManager(
             emit=lambda name, data: self._emit(name, data),
             on_change=self._claude_chats_changed,
@@ -2363,6 +2367,8 @@ class Api:
     def _emit(self, event_name: str, data: Any) -> None:
         """Send one Python-originated event to the frontend (section 4.8)."""
         emit_event(self.window, event_name, data)
+        if event_name == "claude_event" and isinstance(data, Mapping) and data.get("kind") == "permission":
+            self.ask_notifier.ask_shown(dict(data))
 
     def _manifest_path(self) -> Path:
         """``backup_manifest.json`` in the app-settings folder (section 3.2)."""
