@@ -121,6 +121,8 @@ OUTWARD_MCP_RE = re.compile(
 )
 #: How long a permission pop-up waits before the question counts as refused.
 PERMIT_TIMEOUT_SECONDS = 600
+#: Most missed (timed-out) questions kept for the "Missed" list; the oldest go first.
+MAX_MISSED = 50
 #: Most "Always allow" rules kept, and the longest one.
 MAX_ALWAYS_RULES = 500
 MAX_RULE_LENGTH = 2000
@@ -1214,6 +1216,9 @@ class ClaudeManager:
         #: One ``--settings`` file per chat (allowed rules, queue hook), next to the queue folders.
         self.settings_root = settings_root or self.queue_root.parent / "claude-settings"
         self.permit_timeout = permit_timeout
+        #: Pop-ups nobody answered in time, oldest first: ask id -> what the "Missed" list shows.
+        #: Kept in memory only (they name tool input, which may hold PHI).
+        self.missed: dict[str, dict[str, Any]] = {}
         #: "Always allow" rules: passed to every turn, kept in settings.json by the Api.
         self.always: set[str] = set()
         self._on_change = on_change
@@ -1696,6 +1701,15 @@ class ClaudeManager:
                     continue
                 chat.asks[ask_id] = request
                 shown.append((ask_id, request))
+            # The tool gave up (timed out: Claude was told no) and removed its file:
+            # the pop-up has nobody waiting for it, so it must not block the others.
+            expired = [ask_id for ask_id in chat.asks if not (folder / f"{ask_id}.ask").exists()]
+            for ask_id in expired:
+                self._remember_missed(chat, ask_id, chat.asks.pop(ask_id))
+            missed = len(self.missed)
+        if expired:
+            self._emit("claude_event", {"chat": chat.id, "kind": "permission_done", "ids": expired,
+                                        "choice": "timeout", "missed": missed})
         for request, message in auto_refused:
             name = str(request.get("tool_name", ""))[:60]
             self._emit("claude_event", {
@@ -1721,6 +1735,78 @@ class ClaudeManager:
         with self._lock:
             return [self._ask_event(chat, ask_id, request)
                     for chat in self._chats.values() for ask_id, request in chat.asks.items()]
+
+    # -- missed pop-ups (timed out) -------------------------------------
+    def _remember_missed(self, chat: _Chat, ask_id: str, request: dict[str, Any]) -> None:
+        """Keep a timed-out question so the user can still allow it later (call with the lock held)."""
+        name = str(request.get("tool_name", ""))[:60]
+        self.missed[ask_id] = {
+            "id": ask_id, "chat": chat.id, "title": chat.title, "tool": name,
+            "summary": summarize_tool(name, request.get("input")), "at": int(time.time() * 1000),
+            "denial": {"tool_name": request.get("tool_name"), "tool_input": request.get("input"),
+                       "tool_use_id": request.get("tool_use_id")},
+        }
+        while len(self.missed) > MAX_MISSED:
+            self.missed.pop(next(iter(self.missed)))
+
+    def missed_list(self) -> list[dict[str, Any]]:
+        """Questions nobody answered in time, newest first (chats since removed are dropped)."""
+        with self._lock:
+            for ask_id in [a for a, m in self.missed.items() if m["chat"] not in self._chats]:
+                self.missed.pop(ask_id, None)
+            return [{k: v for k, v in m.items() if k != "denial"}
+                    | {"title": self._chats[m["chat"]].title,
+                       "running": self._chats[m["chat"]].turn is not None}
+                    for m in reversed(self.missed.values())]
+
+    def answer_missed(
+        self, ask_id: Any, choice: Any, *, cwd: Path, encrypted_dir: Path, notes_root: Path,
+        phi_notes: bool = False,
+    ) -> dict[str, Any]:
+        """``allow``: allow that exact use in its chat and ask Claude to redo it; ``dismiss``: forget it.
+
+        A chat still replying gets the request as a queued message (the rule
+        covers the retry at once); an idle chat gets it as its next message.
+        """
+        if choice not in ("allow", "dismiss"):
+            raise ClaudeError("invalid_input", "Pick an answer.")
+        with self._lock:
+            item = self.missed.get(ask_id) if isinstance(ask_id, str) else None
+            if item is None:
+                raise ClaudeError("not_found", "That question is not in the list any more.")
+            chat = self._chats.get(item["chat"])
+            if chat is None:
+                self.missed.pop(ask_id, None)
+                raise ClaudeError("not_found", "That chat is not in the list any more.")
+            if choice == "dismiss":
+                self.missed.pop(ask_id, None)
+                return {"missed": len(self.missed)}
+            denial = item["denial"]
+            rule = allow_rule(denial, "exact", encrypted_dir) or allow_rule(denial, "tool", encrypted_dir)
+            if rule is None:
+                raise ClaudeError("not_allowed", f"{item['tool']} cannot be allowed from here.")
+            busy = chat.turn is not None
+            # Before sending, so the new turn starts with it (and a running one matches it at once).
+            had_rule = rule in chat.allowed
+            chat.allowed.add(rule)
+        # Same opening as :meth:`allow`, so the page shows it as "Allowed. Claude retried."
+        prompt = ("I have now allowed this (its permission pop-up timed out before I saw it), "
+                  f"so please go ahead and do it:\n- {item['tool']}: {item['summary']}")
+        try:
+            if busy:
+                out = self.queue(chat.id, prompt)
+            else:
+                out = self.send(chat.id, prompt, cwd=cwd, encrypted_dir=encrypted_dir, notes_root=notes_root,
+                                phi_notes=phi_notes)
+        except Exception:
+            # The retry never left: take the rule back and keep the question in the list.
+            if not had_rule:
+                with self._lock:
+                    chat.allowed.discard(rule)
+            raise
+        with self._lock:
+            self.missed.pop(ask_id, None)
+            return {**out, "missed": len(self.missed), "queued": busy}
 
     def answer_permission(self, chat_id: Any, ask_id: Any, choice: Any, note: Any = None) -> dict[str, Any]:
         """The user's answer in the pop-up: ``once``, ``always``, ``wide``, ``chat`` or ``deny``.

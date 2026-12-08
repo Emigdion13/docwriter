@@ -628,6 +628,8 @@ BRIDGE_SURFACE = [
     "claude_permission",
     "claude_always",
     "claude_always_remove",
+    "claude_missed",
+    "claude_missed_answer",
     "claude_history",
     "claude_paste_image",
     "claude_forget",
