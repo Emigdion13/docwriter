@@ -18,21 +18,23 @@ Safe:  reading, searching, the agents, ToolSearch, Slack reads and posts
 Asks:  edits to repos, tools, ~/.claude (memory, agents, hooks, settings),
        deleting files, git commits/pushes/resets, Jira/Confluence writes,
        new Slack channels/canvases/lists/uploads, web fetches, curl, inline
-       code that writes or runs other programs, and anything unknown.
+       code that runs other programs or writes outside scratch, and anything
+       unknown.
 """
 from __future__ import annotations
 
 import ast
+import collections
 import posixpath
 import re
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 # -- tools -----------------------------------------------------------------
 SAFE_TOOLS = frozenset({
     "Read", "Glob", "Grep", "LS", "NotebookRead", "TodoWrite", "Task", "Agent", "Skill",
     "ToolSearch", "SendMessage", "ListAgents", "Monitor", "TaskOutput", "BashOutput",
-    "TaskStop", "KillShell", "KillBash",
+    "TaskStop", "KillShell", "KillBash", "CronList",
 })
 EDIT_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit"})
 SLACK = "mcp__plugin_slack_slack__"
@@ -94,8 +96,8 @@ class _Paths:
     def __init__(self, home: Path | str | None):
         self.home = Path(home or Path.home()).as_posix().rstrip("/")
         h = self.home
-        self.scratch = [f"{h}/scratch", f"{h}/tools/sqlq/scratch", f"{h}/tools/scratch",
-                        f"{h}/AppData/Local/Temp"]
+        self.scratch = [f"{h}/scratch", f"{h}/tools/sqlq/scratch", f"{h}/tools/logq/scratch",
+                        f"{h}/tools/scratch", f"{h}/AppData/Local/Temp"]
         self.tools = f"{h}/tools"
         self.notes_py = f"{h}/repos/vaultnotes/notes.py"
 
@@ -139,9 +141,11 @@ PY_BAD_NAMES = frozenset({
     "exec", "eval", "compile", "__import__", "getattr", "setattr", "delattr", "globals", "locals",
     "vars", "breakpoint", "input", "memoryview",
 })
+#: ``write``/``writelines`` are fine: the only writable handle these modules hand out is
+#: ``open(path, "w")``, and that is checked (scratch only, 2026-12-07).
 PY_BAD_ATTRS = frozenset({
-    "unlink", "rmdir", "removedirs", "rmtree", "rename", "renames", "write", "write_text",
-    "write_bytes", "writelines", "mkdir", "makedirs", "symlink", "symlink_to", "hardlink_to", "link",
+    "unlink", "rmdir", "removedirs", "rmtree", "rename", "renames", "write_text", "FileIO",
+    "write_bytes", "mkdir", "makedirs", "symlink", "symlink_to", "hardlink_to", "link",
     "chmod", "chown", "lchmod", "truncate", "kill", "killpg", "system", "popen", "startfile",
     "putenv", "unsetenv", "touch", "copy", "copyfile", "copytree", "copy2", "move", "urlopen",
     "urlretrieve", "request", "connect", "send", "sendall", "execv", "execve", "execl", "execlp",
@@ -152,12 +156,15 @@ PY_MODULE_OBJECTS = frozenset({"os", "shutil", "subprocess", "socket", "pathlib"
 PY_COMMON_STR_METHODS = frozenset({"replace", "remove"})
 
 
-def python_code_ok(code: str) -> bool:
-    """Whether inline Python only computes and reads: safe imports, no writes, no processes."""
+def python_code_ok(code: str, scratch_ok: Callable[[str], bool] | None = None) -> bool:
+    """Whether inline Python only computes and reads: safe imports, no processes, and files
+    written only through ``open(<path>, "w")`` where ``scratch_ok(path)`` (a literal path, or a
+    name bound once to one)."""
     try:
         tree = ast.parse(code)
     except (SyntaxError, ValueError):
         return False
+    consts = _str_consts(tree)
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             if any(a.name.split(".")[0] not in PY_SAFE_MODULES or a.name.startswith("urllib.request")
@@ -185,9 +192,45 @@ def python_code_ok(code: str) -> bool:
         elif isinstance(node, ast.Call):
             func = node.func
             fname = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else None
-            if fname == "open" and not _read_mode(node):
-                return False
+            if fname != "open":
+                continue
+            plain = isinstance(func, ast.Name) or (isinstance(func.value, ast.Name) and func.value.id == "io")
+            if not plain:  # Path(x).open("w"): the mode is the first argument
+                if not _read_mode(node, mode_index=0):
+                    return False
+            elif not _read_mode(node):
+                target = node.args[0] if node.args else next(
+                    (k.value for k in node.keywords if k.arg == "file"), None)
+                path = target.value if isinstance(target, ast.Constant) and isinstance(target.value, str) \
+                    else consts.get(target.id) if isinstance(target, ast.Name) else None
+                if path is None or scratch_ok is None or not scratch_ok(path):
+                    return False
     return True
+
+
+def _str_consts(tree: ast.AST) -> dict[str, str]:
+    """Names assigned exactly once, to a plain string (``fp = r'C:/.../x.json'``)."""
+    bindings: collections.Counter[str] = collections.Counter()
+    for node in ast.walk(tree):  # every way a name gets (re)bound
+        if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+            bindings[node.id] += 1
+        elif isinstance(node, ast.arg):
+            bindings[node.arg] += 1
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bindings[node.name] += 1
+        elif isinstance(node, ast.alias):
+            bindings[(node.asname or node.name).split(".")[0]] += 1
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            bindings.update({n: 2 for n in node.names})
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            bindings[node.name] += 1
+    out = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name) \
+                and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str) \
+                and bindings[node.targets[0].id] == 1:
+            out[node.targets[0].id] = node.value.value
+    return out
 
 
 def _is_path_like(node: ast.AST) -> bool:
@@ -199,8 +242,8 @@ def _is_path_like(node: ast.AST) -> bool:
     return False
 
 
-def _read_mode(call: ast.Call) -> bool:
-    mode: ast.AST | None = call.args[1] if len(call.args) > 1 else None
+def _read_mode(call: ast.Call, mode_index: int = 1) -> bool:
+    mode: ast.AST | None = call.args[mode_index] if len(call.args) > mode_index else None
     for kw in call.keywords:
         if kw.arg == "mode":
             mode = kw.value
@@ -246,11 +289,11 @@ def _matching(text: str, i: int, open_c: str, close_c: str) -> int:
 def tokenize(text: str, subs: list[str]) -> list[tuple[str, str]]:
     """Shell words and operators.  Command substitutions go to ``subs`` (checked as commands too).
 
-    Tokens: ("w", word), ("op", op), ("r", redirect op).  Heredoc bodies are data and are skipped.
+    Tokens: ("w", word), ("op", op), ("r", redirect op).  ("h", heredoc body or None).
     """
     tokens: list[tuple[str, str]] = []
     word: list[str] | None = None
-    heredocs: list[tuple[str, bool, bool]] = []
+    heredocs: list[tuple[str, bool, bool, int]] = []
     i, n = 0, len(text)
 
     def flush() -> None:
@@ -341,7 +384,7 @@ def tokenize(text: str, subs: list[str]) -> list[tuple[str, str]]:
             flush()
             tokens.append(("op", "\n"))
             i += 1
-            for delim, strip, quoted in heredocs:
+            for delim, strip, quoted, at in heredocs:
                 body = []
                 while i < n:
                     end = text.find("\n", i)
@@ -352,6 +395,9 @@ def tokenize(text: str, subs: list[str]) -> list[tuple[str, str]]:
                     body.append(line)
                 if not quoted and any(s in "\n".join(body) for s in ("$(", "`")):
                     raise Unsafe("substitution in a heredoc")
+                # the body, for `python - <<'EOF'`; None when the shell would expand $vars in it
+                joined = "\n".join(body)
+                tokens[at] = ("h", joined if quoted or "$" not in joined else None)
             heredocs = []
         elif c in "<>" or (c == "&" and text.startswith(">", i + 1)):
             if word is not None and "".join(word).isdigit():
@@ -370,7 +416,8 @@ def tokenize(text: str, subs: list[str]) -> list[tuple[str, str]]:
                 if not m:
                     raise Unsafe("odd heredoc")
                 quoted = bool(m.group(1)) or text[i] == "\\"
-                heredocs.append((m.group(2) if m.group(1) else m.group(3), strip, quoted))
+                heredocs.append((m.group(2) if m.group(1) else m.group(3), strip, quoted, len(tokens)))
+                tokens.append(("h", None))
                 i += m.end()
             elif text.startswith(("<(", ">("), i):
                 end = _matching(text, i + 2, "(", ")")
@@ -411,10 +458,10 @@ def segments(tokens: list[tuple[str, str]]) -> list[tuple[list[str], list[tuple[
             if words or redirs:
                 out.append((words, redirs))
             words, redirs = [], []
+        elif kind == "h":
+            redirs.append(("<<", value))
         elif kind == "r":
-            if value.startswith("<<") and value != "<<<":
-                pass
-            elif k + 1 < len(tokens) and tokens[k + 1][0] == "w":
+            if k + 1 < len(tokens) and tokens[k + 1][0] == "w":
                 redirs.append((value, tokens[k + 1][1]))
                 k += 1
             elif value != "<<<":
@@ -467,6 +514,7 @@ class _Shell:
         self.paths = paths
         self.cwd = cwd
         self.vars: dict[str, str | None] = dict(vars_ or {})
+        self.stdin: str | None = None  # the heredoc body fed to the current command
 
     def norm(self, word: str) -> str | None:
         return self.paths.norm(word, self.cwd)
@@ -497,6 +545,7 @@ class _Shell:
             if op.startswith(">") or op.startswith("&>") or op == "<>":
                 if not self.scratch(self.expand(target)):
                     raise Unsafe(f"writes {target}")
+        self.stdin = next((t for op, t in reversed(redirs) if op == "<<"), None)  # for `python -`
         assigns = []
         while words and (words[0] in KEYWORDS or re.match(r"^[A-Za-z_]\w*=", words[0])):
             if words[0] not in KEYWORDS:
@@ -719,6 +768,13 @@ class _Shell:
             return
         raise Unsafe("sdm")
 
+    def cmd_schtasks(self, args: list[str]) -> None:
+        """``schtasks /query`` only (Git Bash spells it ``//query``)."""
+        flags = [a.lstrip("/").casefold() for a in args if a.startswith("/") or a.startswith("-")]
+        if flags and flags[0] == "query" and not {"create", "delete", "change", "run", "end"} & set(flags):
+            return
+        raise Unsafe("schtasks")
+
     def cmd_gh(self, args: list[str]) -> None:
         if len(args) >= 2 and args[1] in ("view", "list", "diff", "status", "checks"):
             return
@@ -752,9 +808,13 @@ class _Shell:
                 rest.pop(0)
                 continue
             if flag == "-c":
-                if rest and python_code_ok(rest[0]):
+                if rest and python_code_ok(rest[0], self.scratch):
                     return
                 raise Unsafe("inline python")
+            if flag == "-":  # python - <<'EOF' ... EOF
+                if self.stdin is not None and python_code_ok(self.stdin, self.scratch):
+                    return
+                raise Unsafe("python -")
             if flag == "-m":
                 if rest and rest[0] == "json.tool":
                     return
@@ -768,7 +828,7 @@ class _Shell:
                 return
             if self.paths.is_scratch(script) and script and script.endswith(".py"):
                 try:
-                    if python_code_ok(Path(script).read_text(encoding="utf-8")):
+                    if python_code_ok(Path(script).read_text(encoding="utf-8"), self.scratch):
                         return
                 except OSError:
                     pass
