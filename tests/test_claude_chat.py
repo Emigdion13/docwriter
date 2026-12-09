@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from vaultnotes import claude_chat, claude_permit, claude_queue
+from vaultnotes import claude_chat, claude_permit, claude_queue, juno_policy
 from vaultnotes.api import Api
 from vaultnotes.backup.gdrive_auth import TokenStore
 from vaultnotes.claude_chat import (
@@ -1511,7 +1511,10 @@ def test_wide_covers_matches_files_below_the_folder_and_commands_with_the_prefix
                            "C:/notes/vaults/encrypted", home=HOME)
 
 
-def test_always_allow_a_folder_saves_one_rule_that_answers_later_questions(tmp_path: Path) -> None:
+def test_always_allow_a_folder_saves_one_rule_that_answers_later_questions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # tmp_path is under %TEMP% (scratch) and a plain Read is safe: switch the safe-call
+    # policy off so the pop-up this test is about still shows.
+    monkeypatch.setattr(juno_policy, "auto_allow", lambda *a, **k: False)
     repo = tmp_path / "repo"
     (repo / ".git").mkdir(parents=True)
     write = {"tool_name": "Write", "input": {"file_path": (repo / "a.md").as_posix(), "content": "x"},
@@ -1652,17 +1655,41 @@ def test_a_juno_chat_runs_safe_tools_without_asking_but_not_risky_ones(tmp_path:
     h.wait()
 
 
-def test_an_ordinary_chat_still_asks_for_a_safe_tool(tmp_path: Path) -> None:
+def test_an_ordinary_chat_runs_safe_tools_but_asks_for_slack_posts_and_risky_ones(tmp_path: Path) -> None:
     gate = threading.Event()
     h = Harness(tmp_path, [AskingProcess([message_start()], [result()], gate)])
     chat_id = h.send(None, "look", wait=False)["chat"]["id"]
-    tool_asks(h.permit_root / chat_id, {"tool_name": "Bash", "input": {"command": "cat notes.md"}, "tool_use_id": "t1"})
+    folder = h.permit_root / chat_id
+    # the 2026-12-09 pop-up: a notes.py list piped into grep
+    read = {"tool_name": "Bash", "tool_use_id": "t1", "input": {"command": (
+        "cd C:/Users/JuanNunez/repos/vaultnotes && .venv/Scripts/python notes.py --root "
+        "'C:\\Users\\JuanNunez\\Desktop\\VaultNotes' list ai | grep -i -E \"3696|playbook\"")}}
+    thread, box = tool_asks(folder, read)
+    thread.join(3)
+    assert box["answer"] == (True, "")
+    assert "permission" not in h.kinds()
+    tool_asks(folder, {"tool_name": "mcp__plugin_slack_slack__slack_send_message",
+                       "input": {"channel_id": "C1", "message": "hi"}, "tool_use_id": "t2"})
+    assert first(h, "permission")["tool"] == "mcp__plugin_slack_slack__slack_send_message"
+    gate.set()
+    h.wait()
+
+
+def test_an_ordinary_chat_still_asks_for_a_risky_shell_command(tmp_path: Path) -> None:
+    gate = threading.Event()
+    h = Harness(tmp_path, [AskingProcess([message_start()], [result()], gate)])
+    chat_id = h.send(None, "look", wait=False)["chat"]["id"]
+    tool_asks(h.permit_root / chat_id, {"tool_name": "Bash", "input": {"command": "git push origin main"},
+                                        "tool_use_id": "t1"})
     assert first(h, "permission")["tool"] == "Bash"
     gate.set()
     h.wait()
 
 
-def test_a_pasted_picture_is_read_without_asking_and_nothing_else_is(tmp_path: Path) -> None:
+def test_a_pasted_picture_is_read_without_asking_and_nothing_else_is(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # tmp_path is under %TEMP% (scratch) and a plain Read is safe: switch the safe-call
+    # policy off so the pop-up this test is about still shows.
+    monkeypatch.setattr(juno_policy, "auto_allow", lambda *a, **k: False)
     gate = threading.Event()
     h = Harness(tmp_path, [AskingProcess([message_start()], [result()], gate)])
     h.manager.paste_root = tmp_path / "paste"
