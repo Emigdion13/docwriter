@@ -1912,3 +1912,42 @@ def test_too_much_context_is_refused(tmp_path: Path) -> None:
     with pytest.raises(ClaudeError) as exc:
         h.manager.send(None, "hi", cwd=h.root, encrypted_dir=h.encrypted, notes_root=h.root, context="x" * 20_001)
     assert exc.value.code == "invalid_input"
+
+
+def test_clearing_a_project_removes_only_its_finished_chats() -> None:  # 2026-12-09
+    import types
+    manager = ClaudeManager(lambda *_: None)
+    project = manager.save_project(None, "Support", "")
+    other = manager.save_project(None, "Other", "")
+    base = {"session": SESSION, "title": "t", "updated": "2026-01-01T00:00:00+00:00", "project": project["id"]}
+    manager.load([
+        {**base, "id": "a" * 32, "outcome": "posted"},
+        {**base, "id": "b" * 32, "outcome": "replied", "unseen": True},
+        {**base, "id": "c" * 32, "outcome": "replied"},
+        {**base, "id": "d" * 32, "outcome": "failed"},       # needs a look: stays
+        {**base, "id": "e" * 32, "outcome": "denied"},       # reloaded: its cards are gone, so it's a reply
+        {**base, "id": "f" * 32},                            # replying: stays
+        {**base, "id": "1" * 32, "project": other["id"]},   # another project: stays
+        {**{k: v for k, v in base.items() if k != "project"}, "id": "2" * 32},  # no project: stays
+    ])
+    manager._chats["f" * 32].turn = types.SimpleNamespace(stop=lambda: None)
+    assert manager.clear_project(project["id"]) == 4
+    assert sorted(c["id"][0] for c in manager.chats()) == ["1", "2", "d", "f"]
+    assert manager.clear_project(project["id"]) == 0
+    with pytest.raises(ClaudeError):
+        manager.clear_project("f" * 32)
+
+
+def test_clearing_a_project_through_the_api_is_saved(tmp_path: Path) -> None:  # 2026-12-09
+    api = make_api(tmp_path, FakeWindow())
+    h = Harness(tmp_path, [reply(delta("ok"), result())])
+    api.claude = ClaudeManager(h._emit, api._claude_chats_changed, spawn=h._spawn, find=lambda: "claude")
+    api.claude_enable()
+    project = api.claude_project_save(None, "Support", "")["project"]
+    api.claude_send(None, "Hello", project["id"])
+    h.wait()
+    assert eventually(lambda: saved(tmp_path)["chats"])
+    out = api.claude_project_clear(project["id"])
+    assert out["ok"] and out["removed"] == 1 and out["chats"] == []
+    assert out["projects"][0]["id"] == project["id"]  # the project itself stays
+    assert eventually(lambda: saved(tmp_path)["chats"] == [])

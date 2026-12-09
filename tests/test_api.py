@@ -636,6 +636,7 @@ BRIDGE_SURFACE = [
     "claude_seen",
     "claude_project_save",
     "claude_project_delete",
+    "claude_project_clear",
     "claude_set_choice",
     "claude_map",
     "claude_runs",

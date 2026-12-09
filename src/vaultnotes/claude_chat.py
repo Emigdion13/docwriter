@@ -1372,6 +1372,26 @@ class ClaudeManager:
             self._drop_orphans()
         self._changed()
 
+    def clear_project(self, project_id: Any) -> int:
+        """Take a project's finished chats off the list; returns how many went.
+
+        Finished: not replying, nothing queued, not waiting on a pop-up and not failed
+        (those still need the user).  Claude Code's own history files are left alone,
+        like :meth:`forget`.  Juno opens a Support chat per Slack request, ~40 a day.
+        """
+        with self._lock:
+            if not isinstance(project_id, str) or project_id not in self._projects:
+                raise ClaudeError("not_found", "That project is not in the list any more.")
+            ids = [c.id for c in self._chats.values()
+                   if c.project == project_id and c.turn is None and not c.queued
+                   and c.status() in ("idle", "posted", "reply")]
+        for chat_id in ids:
+            try:
+                self.forget(chat_id)
+            except ClaudeError:  # it went in the meantime
+                pass
+        return len(ids)
+
     def _prompt(self, chat: _Chat | None, notes_root: Path, encrypted_dir: Path, phi_notes: bool) -> str:
         prompt = system_prompt(notes_root, encrypted_dir, phi_notes)
         project = self._projects.get(chat.project) if chat is not None and chat.project else None

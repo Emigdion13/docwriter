@@ -1118,9 +1118,10 @@ export function createClaudeView({ onStateChanged, notify, onOpenFile }) {
     if (!info.enabled) return null;
     const project = projectOf(projectId) || null;
     if (projectId && !project) return null;
-    const answer = await projectDialog({ project });
+    const answer = await projectDialog({ project, finished: project ? finishedIn(project.id).length : 0 });
     if (!answer) return null;
     if (answer.action === 'delete') return deleteProject(project.id);
+    if (answer.action === 'clear') return clearProject(project.id);
     const res = await bridge.claude_project_save(project?.id || null, answer.name, answer.instructions);
     if (res?.error) {
       notify?.(res.message || 'The project could not be saved.');
@@ -1130,6 +1131,43 @@ export function createClaudeView({ onStateChanged, notify, onOpenFile }) {
     if (!project) newChat(res.project.id);
     paint();
     return res.project;
+  }
+
+  /* Mirrors ClaudeManager.clear_project: running, asking and failed chats stay. */
+  function finishedIn(projectId) {
+    return info.chats.filter(c => c.project === projectId && !c.running && ['idle', 'posted', 'reply'].includes(c.status));
+  }
+
+  async function clearProject(projectId) {
+    const project = projectOf(projectId);
+    const n = project ? finishedIn(projectId).length : 0;
+    if (!n) return null;
+    const ok = await confirmAction({
+      title: `Clear ${n} finished chat${n === 1 ? '' : 's'} from “${project.name}”?`,
+      message: 'They leave the list. Chats still replying, waiting on you or failed stay. Claude Code keeps its own history files.',
+      confirmLabel: 'Clear chats',
+      danger: true,
+      iconName: 'trash'
+    });
+    if (!ok) return null;
+    const res = await bridge.claude_project_clear(projectId);
+    if (res?.error) {
+      notify?.(res.message || 'The chats could not be cleared.');
+      return null;
+    }
+    const kept = new Set((res.chats || []).map(c => c.id));
+    for (const thread of [...threads]) {
+      if (!thread.id || kept.has(thread.id)) continue;
+      threads.splice(threads.indexOf(thread), 1);
+      thread.el.remove();
+      if (active === thread) active = null;
+    }
+    info.chats = res.chats || [];
+    if (res.projects) info.projects = res.projects;
+    if (!active) newChat(projectId);
+    paint();
+    notify?.(`${res.removed} chat${res.removed === 1 ? '' : 's'} cleared.`);
+    return true;
   }
 
   async function deleteProject(projectId) {
