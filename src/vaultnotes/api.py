@@ -2932,6 +2932,13 @@ class Api:
         return {"ok": True, "projects": self.claude.projects(), "chats": self.claude.chats()}
 
     @bridge_method
+    def claude_project_clear(self, project_id: str) -> dict[str, Any]:
+        """Take a project's finished chats off the list (running, asking and failed ones stay)."""
+        self._require_claude()
+        removed = self.claude.clear_project(project_id)
+        return {"ok": True, "removed": removed, "projects": self.claude.projects(), "chats": self.claude.chats()}
+
+    @bridge_method
     def claude_stop(self, chat_id: str) -> dict[str, bool]:
         """Stop the reply being written in a chat, and the agents running in it."""
         self.claude.stop(chat_id)

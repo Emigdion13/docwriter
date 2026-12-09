@@ -2,7 +2,8 @@
    CLAUDE PROJECT DIALOG  (frontend/src/ui/claudeProjectDialog.js)
    Create or edit a Claude project: a name, and instructions every chat
    in it starts with.  Resolves { action: 'save', name, instructions },
-   { action: 'delete' } or null.  Python checks and cleans both fields.
+   { action: 'delete' }, { action: 'clear' } or null.  "Clear finished"
+   shows only when finished chats exist (count passed in as `finished`).  Python checks and cleans both fields.
    ================================================================= */
 
 import { icon } from '../icons.js';
@@ -10,7 +11,7 @@ import { icon } from '../icons.js';
 const MAX_NAME = 60;
 const MAX_INSTRUCTIONS = 8000;
 
-export function projectDialog({ project = null } = {}) {
+export function projectDialog({ project = null, finished = 0 } = {}) {
   return new Promise((resolve) => {
     const overlay = document.createElement('div');
     overlay.className = 'overlay';
@@ -35,6 +36,7 @@ export function projectDialog({ project = null } = {}) {
         </label>
         <div class="dlg-actions">
           <button class="btn danger cl-project-del" type="button" data-x="delete">${icon('trash', 14)}<span>Delete</span></button>
+          <button class="btn cl-project-clear" type="button" data-x="clear">${icon('trash', 14)}<span></span></button>
           <button class="btn" type="button" data-x="cancel">Cancel</button>
           <button class="btn primary" type="submit" data-x="ok"></button>
         </div>
@@ -48,6 +50,9 @@ export function projectDialog({ project = null } = {}) {
     overlay.querySelector('[data-x="ok"]').textContent = project ? 'Save' : 'Create project';
     // A new project has nothing to delete (.btn's display would beat `hidden`, so remove it).
     if (!project) overlay.querySelector('[data-x="delete"]').remove();
+    const clearBtn = overlay.querySelector('[data-x="clear"]');
+    if (!project || !finished) clearBtn.remove();
+    else clearBtn.querySelector('span').textContent = `Clear ${finished} finished`;
     name.maxLength = MAX_NAME;
     instructions.maxLength = MAX_INSTRUCTIONS;
     name.value = project?.name || '';
@@ -68,6 +73,8 @@ export function projectDialog({ project = null } = {}) {
     overlay.querySelector('[data-x="cancel"]').onclick = () => done(null);
     const del = overlay.querySelector('[data-x="delete"]');
     if (del) del.onclick = () => done({ action: 'delete' });
+    const clear = overlay.querySelector('[data-x="clear"]');
+    if (clear) clear.onclick = () => done({ action: 'clear' });
     form.addEventListener('submit', (e) => {
       e.preventDefault();
       if (!name.value.trim()) {

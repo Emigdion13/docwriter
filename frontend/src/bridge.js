@@ -1416,6 +1416,15 @@ export const bridge = {
     return { ok: true, changed, chats: mockClaudePublic() };
   },
 
+  async claude_project_clear(project_id) {
+    const api = await waitForBridge();
+    if (api?.claude_project_clear) return await api.claude_project_clear(project_id);
+    const done = c => c.project === project_id && !c.running && ['idle', 'posted', 'reply'].includes(c.status);
+    const removed = mockClaude.chats.filter(done).length;
+    mockClaude.chats = mockClaude.chats.filter(c => !done(c));
+    return { ok: true, removed, chats: mockClaudePublic() };
+  },
+
   async claude_forget(chat_id) {
     const api = await waitForBridge();
     if (api?.claude_forget) return await api.claude_forget(chat_id);
