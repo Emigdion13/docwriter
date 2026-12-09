@@ -2226,8 +2226,10 @@ class ClaudeManager:
             return True, ""
         if wide_covers(rules, request, self.encrypted_dir):
             return True, ""
-        if chat.context and juno_policy.auto_allow(name, data, cwd=self.cwd):
-            return True, ""  # a Juno chat (inbox request): nobody is there to ask
+        # Safe calls (reads, Juan's query tools, scratch writes) don't ask in any chat.  A Juno
+        # chat (inbox request) has nobody to ask, so its Slack posts go too; Juan's chats ask.
+        if juno_policy.auto_allow(name, data, cwd=self.cwd, posts=bool(chat.context)):
+            return True, ""
         return None
 
     def _check_asks(self, chat: _Chat) -> None:
