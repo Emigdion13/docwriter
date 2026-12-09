@@ -85,7 +85,7 @@ MAX_PROJECTS = 50
 MAX_PROJECT_NAME_LENGTH = 60
 MAX_INSTRUCTIONS_LENGTH = 8_000
 #: Replies being written at once.
-MAX_RUNNING = 4
+MAX_RUNNING = 15
 #: The most text one message may hold (a pasted log is fine, a book is not).
 MAX_PROMPT_LENGTH = 100_000
 #: The most hidden context an inbox request may give its chat (rules and ids, not data).
