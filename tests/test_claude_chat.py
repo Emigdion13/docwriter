@@ -22,6 +22,7 @@ from vaultnotes.backup.gdrive_auth import TokenStore
 from vaultnotes.claude_chat import (
     MAX_CHATS_KEPT,
     MAX_PROMPT_LENGTH,
+    MAX_RUNNING,
     ClaudeError,
     ClaudeManager,
     Translator,
@@ -483,13 +484,13 @@ def test_skills_still_go_to_claude(tmp_path: Path) -> None:
 
 
 def test_only_a_few_replies_run_at_once(tmp_path: Path) -> None:
-    h = Harness(tmp_path, [reply(hold=True) for _ in range(5)])
-    ids = [h.send(None, f"chat {i}", wait=False)["chat"]["id"] for i in range(4)]
+    h = Harness(tmp_path, [reply(hold=True) for _ in range(MAX_RUNNING + 1)])
+    ids = [h.send(None, f"chat {i}", wait=False)["chat"]["id"] for i in range(MAX_RUNNING)]
     with pytest.raises(ClaudeError) as exc:
         h.send(None, "one more", wait=False)
     assert exc.value.code == "too_many"
     h.manager.stop_all()
-    assert all(h.spawned[i][2].killed for i in range(4)) and len(ids) == 4
+    assert all(h.spawned[i][2].killed for i in range(MAX_RUNNING)) and len(ids) == MAX_RUNNING
 
 
 # ----------------------------------------------------------------------
