@@ -12,6 +12,11 @@
    second); the clock between events ticks here.  `bridge.claude_map()` is
    the picture to start from.  The same orbs also float in a corner of every
    other space, so a run is never out of sight.
+
+   Asleep while hidden: the dashboard's own orbs, stats and Recent list are
+   torn down and not touched; only the small corner orbs keep ticking.
+   Opening it shows "Waking up" for WAKE_MS while it rebuilds from
+   `bridge.claude_map()`, then reveals the live picture.
    ================================================================= */
 
 import { bridge, events } from '../bridge.js';
@@ -20,6 +25,7 @@ import { icon } from '../icons.js';
 const FADE_MS = 30_000;         // Done -> gone (the user asked for 30 s)
 const HOLD_MS = 3_000;          // "Done" stays bright this long before fading
 const TICK_MS = 1000;
+const WAKE_MS = 2000;           // "Waking up" on open (the user asked for 2 s)
 
 /* ---- small formatters ---- */
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -348,6 +354,12 @@ export function createMapView({ onOpenChat, onStateChanged } = {}) {
         <p>Juno is napping. Start a chat in Claude, or wait for a Slack ask, and it shows up here.</p>
       </div>
       <div class="map-orbs"></div>
+      <div class="map-wake" aria-live="polite">
+        <div class="fig fig-lead fig-waking in">${figureSvg()}</div>
+        <h3>Waking up…</h3>
+        <p>Catching up on what Claude and Juno did.</p>
+        <span class="wake-bar" aria-hidden="true"><i></i></span>
+      </div>
     </div>
     <footer class="map-recent">
       <h4>Recent</h4>
@@ -358,13 +370,15 @@ export function createMapView({ onOpenChat, onStateChanged } = {}) {
   float.className = 'map-float';
   float.setAttribute('aria-label', 'Claude at work');
 
+  el.style.setProperty('--wake', `${WAKE_MS}ms`);
   const stageOrbs = el.querySelector('.map-orbs');
   const recentRow = el.querySelector('.recent-row');
   const orbs = new Map();      // chat -> Orb on the stage
-  const minis = new Map();     // chat -> Orb floating in the corner
+  const minis = new Map();     // chat -> Orb floating in the corner (always kept: the source of truth)
   let today = { runs: 0, cost: 0, ms: 0 };
   let recent = [];
-  let visible = false;
+  let visible = false;         // shown (waking or awake); hidden = asleep, `orbs` is empty
+  let wakeId = 0;              // a newer show/hide cancels a pending wake
   let timer = null;
 
   const map = {
@@ -388,12 +402,12 @@ export function createMapView({ onOpenChat, onStateChanged } = {}) {
     [...orbs.values()].forEach((o, i) => o.el.style.setProperty('--k', i));
     renderStats();
     onStateChanged?.(summary());
-    if (orbs.size && !timer) timer = setInterval(tickAll, TICK_MS);
-    if (!orbs.size && timer) { clearInterval(timer); timer = null; }
+    if (minis.size && !timer) timer = setInterval(tickAll, TICK_MS);
+    if (!minis.size && timer) { clearInterval(timer); timer = null; }
   }
 
   function summary() {
-    const live = [...orbs.values()].filter(o => isLive(o.run.status));
+    const live = [...minis.values()].filter(o => isLive(o.run.status));
     return {
       live: live.length,
       cost: live.reduce((s, o) => s + (o.run.cost || 0), 0),
@@ -402,6 +416,7 @@ export function createMapView({ onOpenChat, onStateChanged } = {}) {
   }
 
   function renderStats() {
+    if (!visible) return;
     const live = [...orbs.values()].filter(o => isLive(o.run.status));
     const set = (k, v) => { const n = el.querySelector(`[data-k="${k}"]`); if (n && n.textContent !== v) n.textContent = v; };
     set('live', String(live.length));
@@ -412,6 +427,7 @@ export function createMapView({ onOpenChat, onStateChanged } = {}) {
   }
 
   function renderRecent() {
+    if (!visible) return;
     if (!recent.length) {
       recentRow.innerHTML = '<span class="recent-none">Finished replies show up here.</span>';
       return;
@@ -431,16 +447,18 @@ export function createMapView({ onOpenChat, onStateChanged } = {}) {
 
   function upsert(run) {
     if (!run?.chat) return;
-    const known = orbs.get(run.chat);
-    // A finished run we already let go of: do not bring it back.
-    if (!known && !isLive(run.status) && run.ended && Date.now() - run.ended > FADE_MS) return;
-    if (known) known.update(run);
-    else {
-      const o = new Orb(map, run);
-      orbs.set(run.chat, o);
-      stageOrbs.appendChild(o.el);
-    }
     const mini = minis.get(run.chat);
+    // A finished run we already let go of: do not bring it back.
+    if (!mini && !isLive(run.status) && run.ended && Date.now() - run.ended > FADE_MS) return;
+    if (visible) {
+      const known = orbs.get(run.chat);
+      if (known) known.update(run);
+      else {
+        const o = new Orb(map, run);
+        orbs.set(run.chat, o);
+        stageOrbs.appendChild(o.el);
+      }
+    }
     if (mini) mini.update(run);
     else {
       const m = new Orb(map, run, { mini: true });
@@ -459,7 +477,8 @@ export function createMapView({ onOpenChat, onStateChanged } = {}) {
   }
 
   function tickAll() {
-    for (const set of [orbs, minis]) for (const o of set.values()) o.tick();
+    // Copies: a tick can drop its orb.  Asleep, `orbs` is empty.
+    for (const set of [orbs, minis]) for (const o of [...set.values()]) o.tick();
     renderStats();
   }
 
@@ -473,17 +492,30 @@ export function createMapView({ onOpenChat, onStateChanged } = {}) {
     const seen = new Set();
     for (const run of res.runs || []) {
       seen.add(run.chat);
+      const mini = minis.get(run.chat);
+      if (!mini && !isLive(run.status) && run.ended && Date.now() - run.ended > FADE_MS) continue;
+      if (mini) mini.update(run);
+      else {
+        const m = new Orb(map, run, { mini: true });
+        minis.set(run.chat, m);
+        float.prepend(m.el);
+      }
+      if (!visible) continue;
       const known = orbs.get(run.chat);
-      if (known) { known.update(run); minis.get(run.chat)?.update(run); continue; }
-      if (!isLive(run.status) && run.ended && Date.now() - run.ended > FADE_MS) continue;
-      const o = new Orb(map, run);
-      orbs.set(run.chat, o);
-      stageOrbs.appendChild(o.el);
-      const m = new Orb(map, run, { mini: true });
-      minis.set(run.chat, m);
-      float.prepend(m.el);
+      if (known) known.update(run);
+      else {
+        const o = new Orb(map, run);
+        orbs.set(run.chat, o);
+        stageOrbs.appendChild(o.el);
+      }
     }
     layout();
+  }
+
+  /* Asleep: drop the dashboard's own orbs (and their figures/animations). */
+  function sleep() {
+    for (const o of orbs.values()) o.el.remove();
+    orbs.clear();
   }
 
   events.on('claude_map', upsert);
@@ -496,8 +528,24 @@ export function createMapView({ onOpenChat, onStateChanged } = {}) {
     element: el,
     floatElement: float,
     refresh,
-    async show() { visible = true; el.classList.add('is-visible'); layout(); await refresh(); },
-    hide() { visible = false; el.classList.remove('is-visible'); layout(); },
+    async show() {
+      if (visible) { await refresh(); return; }
+      const id = ++wakeId;
+      visible = true;
+      el.classList.add('is-visible', 'is-waking');
+      layout();
+      // Rebuild behind the "Waking up" screen; reveal after WAKE_MS.
+      await Promise.all([refresh(), new Promise(r => setTimeout(r, WAKE_MS))]);
+      if (id !== wakeId) return;   // left (or reopened) during the wake
+      el.classList.remove('is-waking');
+    },
+    hide() {
+      ++wakeId;
+      visible = false;
+      el.classList.remove('is-visible', 'is-waking');
+      sleep();
+      layout();
+    },
     getState: summary
   };
 }

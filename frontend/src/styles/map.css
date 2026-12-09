@@ -147,6 +147,26 @@
 .fig-nap .zz b:nth-child(2) { animation-delay: 1s; font-size: 15px; }
 .fig-nap .zz b:nth-child(3) { animation-delay: 2s; font-size: 18px; }
 
+/* ---- Waking up: shown for --wake after opening while it rebuilds ---- */
+.map-wake {
+  position: absolute; inset: 0;
+  display: none; flex-direction: column; align-items: center; justify-content: center; gap: 6px;
+  text-align: center;
+}
+.map-wake h3 { margin: 14px 0 0; font: 600 17px var(--font-display); }
+.map-wake p { margin: 0; max-width: 340px; color: var(--muted); font-size: 13px; line-height: 1.5; }
+.ws-map.is-waking .map-wake { display: flex; }
+.ws-map.is-waking .map-orbs, .ws-map.is-waking .map-empty { display: none; }
+.ws-map.is-waking .map-recent { visibility: hidden; }
+.fig-waking { --fig: 74px; position: relative; }
+.fig-waking .fig-svg { animation: fig-stretch 1s ease-in-out infinite alternate; }
+.fig-waking .fig-eyes rect { animation: fig-eyes-open var(--wake, 2s) ease-out both; }
+.wake-bar { width: 140px; height: 3px; margin-top: 12px; border-radius: 3px; background: color-mix(in srgb, var(--muted) 25%, transparent); overflow: hidden; }
+.wake-bar i { display: block; height: 100%; background: var(--claude); transform-origin: left; animation: wake-fill var(--wake, 2s) linear both; }
+@keyframes fig-stretch { from { transform: scaleY(.95) translateY(2px); } to { transform: scaleY(1.04) translateY(-2px); } }
+@keyframes fig-eyes-open { from { transform: scaleY(.15); } to { transform: scaleY(1); } }
+@keyframes wake-fill { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+
 /* =================================================================
    The orb
    ================================================================= */
