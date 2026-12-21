@@ -207,6 +207,29 @@
   border: 1px solid var(--glass-border);
 }
 
+/* A ```mermaid block drawn as a diagram (ui/mermaid.js). */
+.preview .vn-mermaid {
+  margin: 0 0 16px;
+  padding: 16px;
+  overflow-x: auto;
+  text-align: center;
+  border-radius: 14px;
+  background: var(--code-bg);
+  border: 1px solid var(--glass-border);
+}
+
+.preview .vn-mermaid svg {
+  max-width: 100%;
+  height: auto;
+}
+
+.preview .vn-mermaid-error {
+  margin-top: 10px;
+  font: 500 12px/1.4 var(--font-mono);
+  color: #e06c75;
+  white-space: normal;
+}
+
 .preview pre.code code {
   padding: 0;
   background: none;
