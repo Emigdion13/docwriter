@@ -5,12 +5,16 @@
 
 import DOMPurify from 'dompurify';
 import { bridge } from '../bridge.js';
+import { renderMermaidBlocks } from './mermaid.js';
 
 const OPEN_PREFIX = '#vn-open/';
 const NEW_PREFIX = '#vn-new/';
 const MISSING_PREFIX = '#vn-missing/';
 
 let previewContainer = null;
+/* Each render gets a number; slow diagram drawing from an older one stops. */
+let renderSeq = 0;
+let lastRender = null;
 let linkHandlers = {
   onOpenNoteByTitle: null,
   onCreateNotePrompt: null,
@@ -91,6 +95,13 @@ export function initPreview(container, handlers = {}) {
   previewContainer = container;
   linkHandlers = { ...linkHandlers, ...handlers };
 
+  // Diagrams are drawn in the theme's colours: redraw when the theme changes.
+  new MutationObserver(() => {
+    if (lastRender && previewContainer.querySelector('.vn-mermaid')) {
+      renderPreview(lastRender.spaceId, lastRender.body);
+    }
+  }).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+
   previewContainer.addEventListener('click', (e) => {
     const copy = e.target.closest?.('.vn-copy');
     if (copy) {
@@ -149,12 +160,15 @@ export function initPreview(container, handlers = {}) {
  */
 export async function renderPreview(spaceId, body) {
   if (!previewContainer) return;
+  const seq = ++renderSeq;
+  lastRender = { spaceId, body };
   if (!body) {
     previewContainer.innerHTML = '';
     return;
   }
 
   const rawHtml = await bridge.render_preview(spaceId, body);
+  if (seq !== renderSeq) return; // A newer render already took over.
   const cleanHtml = DOMPurify.sanitize(rawHtml, {
     ADD_TAGS: [
       'div', 'span', 'code', 'pre', 'article', 'blockquote', 'table', 'thead',
@@ -174,6 +188,9 @@ export async function renderPreview(spaceId, body) {
   if (linkHandlers.onToggleTask) {
     for (const box of ownCheckboxes()) box.disabled = false;
   }
+
+  // ```mermaid blocks become diagrams (loaded on demand, drawn after the text).
+  await renderMermaidBlocks(previewContainer, () => seq === renderSeq);
 }
 
 /**
