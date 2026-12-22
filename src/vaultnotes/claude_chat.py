@@ -216,7 +216,10 @@ def system_prompt(notes_root: Path | str, encrypted_dir: Path | str, phi_notes: 
         "The user may share a SQL result they reviewed for PHI: read it with notes.py results "
         "(it fails when nothing is shared). Summarise findings in notes, but never paste its rows. "
         "A line like [Image: <path>] in a message is a picture the user pasted: open it with the Read tool. "
-        "Keep replies readable in a narrow chat window."
+        "Keep replies readable in a narrow chat window. "
+        "A ```mermaid code block in a reply is drawn as a diagram (flowchart, sequence, class, "
+        "state, ER, timeline, mindmap...): use one when a picture explains it better than text, "
+        "and prefer top-down layouts that fit the narrow window."
     )
 
 
