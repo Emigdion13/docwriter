@@ -338,6 +338,61 @@ pre:hover > .cl-copy,
   color: var(--text);
 }
 
+/* A ```mermaid diagram in a reply (base look in preview.css). */
+.cl-md.preview .vn-mermaid {
+  position: relative;
+  margin: 0 0 12px;
+  padding: 14px 14px 34px;
+}
+
+.cl-diagram-bar {
+  position: absolute;
+  right: 10px;
+  bottom: 7px;
+  display: flex;
+  gap: 6px;
+  opacity: 0;
+  transition: opacity .15s;
+}
+
+.vn-mermaid:hover > .cl-diagram-bar,
+.cl-diagram-bar:focus-within {
+  opacity: 1;
+}
+
+.cl-diagram-bar button {
+  padding: 3px 8px;
+  border: 1px solid var(--glass-border);
+  border-radius: 7px;
+  background: var(--glass-strong);
+  color: var(--muted);
+  font: 500 10.5px/1.2 var(--font-mono);
+  cursor: pointer;
+}
+
+.cl-diagram-bar button:hover {
+  color: var(--text);
+}
+
+.cl-diagram-panel {
+  width: 94vw;
+  height: 90vh;
+  padding: 24px;
+  overflow: auto;
+  display: grid;
+  place-items: center;
+  border-radius: 20px;
+  background: var(--surface);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--shadow);
+  cursor: zoom-out;
+}
+
+.cl-diagram-panel svg {
+  width: 100%;
+  height: 100%;
+}
+
 .cl-actions {
   margin-top: 6px;
   opacity: 0;

@@ -14,6 +14,7 @@ import { bridge, events } from '../bridge.js';
 import { icon } from '../icons.js';
 import { projectDialog } from './claudeProjectDialog.js';
 import { confirmAction } from './dialogs.js';
+import { renderMermaidBlocks } from './mermaid.js';
 
 // The same sanitizing as a note's preview.
 const SANITIZE = {
@@ -25,6 +26,8 @@ const SANITIZE = {
   ADD_ATTR: ['class', 'href', 'title', 'data-file']
 };
 
+// Each reply text element's block (for redrawing diagrams on a theme change).
+const blockOf = new WeakMap();
 // How long text is gathered before the Markdown is drawn again.
 const RENDER_MS = 90;
 // Within this many pixels of the bottom still counts as "at the bottom".
@@ -439,6 +442,7 @@ export function createClaudeView({ onStateChanged, notify, onOpenFile }) {
     }
     block.rendering = true;
     const raw = block.raw;
+    const seq = block.seq = (block.seq || 0) + 1;
     let html = null;
     try {
       html = await bridge.render_chat(raw);
@@ -450,6 +454,11 @@ export function createClaudeView({ onStateChanged, notify, onOpenFile }) {
     if (typeof html === 'string') {
       block.el.innerHTML = DOMPurify.sanitize(html, SANITIZE);
       decorate(block.el);
+      // ```mermaid blocks become diagrams once the text is complete: a block
+      // still being written would not parse and would flicker.
+      if (block.final) {
+        renderMermaidBlocks(block.el, () => block.seq === seq && block.el.isConnected, addDiagramButtons);
+      }
     } else {
       block.el.textContent = raw;
     }
@@ -481,6 +490,54 @@ export function createClaudeView({ onStateChanged, notify, onOpenFile }) {
     }
   }
 
+  /* Copy (the mermaid source, ready to paste into a note) and Expand. */
+  function addDiagramButtons(figure, source) {
+    figure.dataset.source = source;
+    const bar = document.createElement('div');
+    bar.className = 'cl-diagram-bar';
+    bar.innerHTML = '<button class="cl-diagram-expand" type="button">Expand</button>' +
+      '<button class="cl-diagram-copy" type="button" title="Copy the diagram\'s Mermaid text">Copy</button>';
+    figure.appendChild(bar);
+  }
+
+  function showDiagram(figure) {
+    const svg = figure.querySelector('svg');
+    if (!svg) return;
+    const overlay = document.createElement('div');
+    overlay.className = 'overlay cl-diagram-overlay';
+    overlay.setAttribute('role', 'dialog');
+    overlay.setAttribute('aria-modal', 'true');
+    overlay.setAttribute('aria-label', 'Diagram');
+    const panel = document.createElement('div');
+    panel.className = 'cl-diagram-panel';
+    const big = svg.cloneNode(true);
+    big.removeAttribute('style'); // Mermaid caps the width inline; let it fill the panel.
+    panel.appendChild(big);
+    overlay.appendChild(panel);
+    const close = () => {
+      document.removeEventListener('keydown', onKey, true);
+      overlay.remove();
+    };
+    const onKey = (e) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        close();
+      }
+    };
+    overlay.addEventListener('click', close);
+    document.addEventListener('keydown', onKey, true);
+    document.body.appendChild(overlay);
+    requestAnimationFrame(() => overlay.classList.add('open'));
+  }
+
+  // Diagrams are drawn in the theme's colours: draw them again when it changes.
+  new MutationObserver(() => {
+    for (const el of root.querySelectorAll('.cl-md')) {
+      const block = blockOf.get(el);
+      if (block?.final && el.querySelector('.vn-mermaid')) scheduleRender(block, true);
+    }
+  }).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+
   async function copyText(text, button) {
     try {
       await navigator.clipboard.writeText(text);
@@ -500,6 +557,16 @@ export function createClaudeView({ onStateChanged, notify, onOpenFile }) {
     if (copyCode) {
       const pre = copyCode.closest('pre');
       copyText((pre.querySelector('code') || pre).textContent, copyCode);
+      return;
+    }
+    const copyDiagram = e.target.closest('.cl-diagram-copy');
+    if (copyDiagram) {
+      copyText(copyDiagram.closest('.vn-mermaid').dataset.source || '', copyDiagram);
+      return;
+    }
+    const expand = e.target.closest('.cl-diagram-expand');
+    if (expand) {
+      showDiagram(expand.closest('.vn-mermaid'));
       return;
     }
     const copyMsg = e.target.closest('.cl-msg-copy');
@@ -550,7 +617,7 @@ export function createClaudeView({ onStateChanged, notify, onOpenFile }) {
   function closeAssistant(thread) {
     const a = thread.assistant;
     if (!a) return;
-    if (a.block) scheduleRender(a.block, true);
+    finishBlock(a);
     if (a.el.querySelector('.cl-md') && !a.el.querySelector('.cl-actions')) {
       const bar = document.createElement('div');
       bar.className = 'cl-actions';
@@ -699,13 +766,22 @@ export function createClaudeView({ onStateChanged, notify, onOpenFile }) {
     return thread.assistant;
   }
 
+  /* A text block gets no more text (a tool call or the end of the reply
+     follows): draw it once more, now with its diagrams. */
+  function finishBlock(a) {
+    if (!a.block || a.block.final) return;
+    a.block.final = true;
+    scheduleRender(a.block, true);
+  }
+
   function appendText(thread, text) {
     const a = ensureAssistant(thread);
     if (!a.block) {
       const el = document.createElement('div');
       el.className = 'cl-md preview';
       a.body.appendChild(el);
-      a.block = { el, raw: '', timer: null, rendering: false, dirty: false, thread };
+      a.block = { el, raw: '', timer: null, rendering: false, dirty: false, final: false, thread };
+      blockOf.set(el, a.block);
     }
     a.block.raw += text;
     a.block.el.dataset.raw = a.block.raw;
@@ -715,6 +791,7 @@ export function createClaudeView({ onStateChanged, notify, onOpenFile }) {
 
   function addTool(thread, ev) {
     const a = ensureAssistant(thread);
+    finishBlock(a);
     a.block = null; // the next text is a new paragraph block
     const row = document.createElement('details');
     row.className = 'cl-tool running';

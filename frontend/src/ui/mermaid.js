@@ -31,8 +31,10 @@ function mermaidBlocks(container) {
  * `isCurrent()` turns false when a newer render has started, and then this one
  * stops touching the page. A block that does not parse stays a code block
  * with the error under it, so a typo never hides the text.
+ * `onDrawn(figure, source)` runs for each drawn diagram (the chat adds its
+ * Copy and Expand buttons there).
  */
-export async function renderMermaidBlocks(container, isCurrent = () => true) {
+export async function renderMermaidBlocks(container, isCurrent = () => true, onDrawn = null) {
   const blocks = mermaidBlocks(container);
   if (!blocks.length) return;
 
@@ -69,6 +71,7 @@ export async function renderMermaidBlocks(container, isCurrent = () => true) {
         ADD_TAGS: ['style']
       });
       pre.replaceWith(figure);
+      onDrawn?.(figure, source);
     } catch (err) {
       // Mermaid may leave its scratch element behind after a failed render.
       document.getElementById(id)?.remove();
